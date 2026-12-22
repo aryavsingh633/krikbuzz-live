@@ -1,130 +1,115 @@
 # Krikbuzz Live — Cricket Scoring Engine Specification
 
 > **Location:** `backend/src/modules/scoring/`
-> **Constraint:** 100% pure TypeScript — zero imports from Express, Prisma, `ws`, or Node I/O. Deterministic and exhaustively unit-tested with Vitest.
+> **Status:** Implemented in Phase 3 (100% pure TypeScript — zero Express, Prisma, `ws`, Redis, AI, React, or Node I/O imports).
+> **Format:** Simulated T20 (**India vs Australia** for demo match `demo`, 20 overs/innings, 10 wickets max, 6 legal balls/over, 4 overs max per bowler).
 
 ---
 
-## 1. Match Format & Representation
+## 1. Module Structure & Public API
 
-- **Demo format:** T20 — **20 overs/innings** (`maxOvers = 20`), **10 wickets max** (`maxWickets = 10`), **6 legal balls/over**.
-- **Over numbering conventions:**
-  - **Overs in API & DB (`overNumber`):** 1-indexed (`1..20`). Over `1` contains legal balls `1..6`; Over `2` contains legal balls `7..12`.
-  - **Display overs string (`formatOvers(legalBalls)`):** standard cricket notation `completedOvers.ballsInCurrentOver`:
-    - `0` legal balls → `"0.0"`
-    - `1` legal ball → `"0.1"`
-    - `6` legal balls → `"1.0"`
-    - `11` legal balls → `"1.5"`
-    - `120` legal balls → `"20.0"`
-  - Never perform floating-point arithmetic on `"1.5"`! All math uses integer `legalBalls`.
-
----
-
-## 2. Delivery Input Schema & Supported Extras
-
-Each delivery input (`DeliveryEvent`) carries:
-- `extraType`: `'NONE' | 'WIDE' | 'NO_BALL' | 'BYE' | 'LEG_BYE'`
-- `battingRuns`: integer `0..6` (runs scored off the bat)
-- `extraRuns`: integer `>= 0` (additional extra runs beyond the base penalty)
-- `wicket`: optional `{ type: 'BOWLED' | 'CAUGHT' | 'LBW' | 'RUN_OUT' | 'STUMPED', dismissedRole: 'STRIKER' | 'NON_STRIKER' }`
-
-### Scoring Matrix per Delivery
-
-| Delivery Type | `isLegal` | Penalty Base | Runs to Team (`totalRuns`) | Runs to Batter | Balls Faced (Batter) | Runs Conceded (Bowler) | Legal Balls (Bowler & Innings) | Valid Dismissals |
-|---|---|---|---|---|---|---|---|---|
-| **Fair delivery** (`NONE`) | `true` | `0` | `battingRuns` | `battingRuns` | `+1` | `battingRuns` | `+1` | Bowled, Caught, LBW, Stumped, Run Out |
-| **Wide** (`WIDE`) | `false` | `1` | `1 + extraRuns` | `0` | `0` | `1 + extraRuns` | `0` | Stumped, Run Out |
-| **No-Ball** (`NO_BALL`) | `false` | `1` | `1 + battingRuns + extraRuns` | `battingRuns` | `+1` | `1 + battingRuns` | `0` | Run Out |
-| **Bye** (`BYE`) | `true` | `0` | `extraRuns` | `0` | `+1` | `0` | `+1` | Run Out |
-| **Leg-Bye** (`LEG_BYE`) | `true` | `0` | `extraRuns` | `0` | `+1` | `0` | `+1` | Run Out |
-
-> **Cricket accuracy check:**
-> - Wides and no-balls do **not** increment `legalBalls` (so the over stays at e.g. `1.2` until a fair delivery is bowled).
-> - Byes and leg-byes **do** increment `legalBalls`, count as a ball faced by the batter, and are **not** charged to the bowler's runs conceded.
-> - On a no-ball, runs scored off the bat count toward both the batter and the bowler; the 1-run penalty counts toward the team and the bowler (not the batter). Extra bye/leg-bye runs off a no-ball are tracked in `extraRuns` and not charged to the batter.
-> - Total extras = `wides + noBalls + byes + legByes`.
+| File | Responsibility |
+|---|---|
+| `scoring.types.ts` | Strongly typed domain models & discriminated unions (`DeliveryInput`, `WicketInput`, `ProcessedDelivery`, `InningsState`, `MatchState`, `OverResultRecord`, `MatchResultOutcome`) |
+| `scoring.constants.ts` | `T20_FORMAT_CONFIG`, `PREDICTION_BUCKETS`, allowed dismissal sets per delivery context |
+| `scoring.errors.ts` | `ScoringError` domain error with typed `ScoringErrorCode` |
+| `scoring.overs.ts` | `formatOvers`, `getCompletedOvers`, `getBallsInCurrentOver`, `getCurrentOverNumber`, `isOverComplete`, `getRemainingLegalBalls`, `getPredictionBucket`, `toSafeSeqNumber` |
+| `scoring.stats.ts` | `calculateCurrentRunRate`, `calculateRequiredRunRate`, `getRunsRequiredToWin`, `calculateStrikeRate`, `calculateEconomyRate`, `roundRate` |
+| `scoring.validation.ts` | Runtime validation for rosters, crease state, bowler quota/consecutive-over rule, sequence ordering, extras, boundaries, dismissals, and free hits |
+| `scoring.innings.ts` | `createInningsState`, `prepareSecondInnings`, `createMatchState`, `checkInningsCompletion`, `buildOverResult` |
+| `scoring.result.ts` | `calculateMatchResult` |
+| `scoring.engine.ts` | `applyDelivery`, `applyMatchDelivery`, `replayInnings`, `verifyInningsInvariants` |
+| `index.ts` | Barrel export |
 
 ---
 
-## 3. Wickets & Batting Order
+## 2. Supported Scoring Matrix
 
-- Max `10` wickets per innings.
-- When a wicket falls:
-  - `wickets += 1`.
-  - Dismissed player (`STRIKER` or `NON_STRIKER`) is marked `OUT` with dismissal type and bowler credit (`BOWLED`, `CAUGHT`, `LBW`, `STUMPED` credit the bowler; `RUN_OUT` does **not** credit the bowler).
-  - If `wickets < 10`, the next unused batter in `battingOrder` (`1..11`) replaces the dismissed player at the crease (their end).
-  - If `wickets === 10`, the innings ends immediately (no next batter needed).
+| Delivery (`extraType`) | `isLegal` | Penalty Base | Team Runs (`totalRuns`) | Batter Runs | Ball Faced | Bowler Runs Conceded | Valid Dismissals (non-free-hit) |
+|---|---|---|---|---|---|---|---|
+| **`NONE`** | `true` | `0` | `battingRuns` | `battingRuns` | `+1` | `battingRuns` | `BOWLED`, `CAUGHT`, `LBW`, `RUN_OUT`, `STUMPED`, `HIT_WICKET` |
+| **`WIDE`** | `false` | `1` | `1 + additionalRuns` | `0` | `0` | `1 + additionalRuns` | `STUMPED`, `RUN_OUT` |
+| **`NO_BALL`** | `false` | `1` | `1 + battingRuns + byeRuns + legByeRuns` | `battingRuns` | `+1` | `1 + battingRuns` | `RUN_OUT` |
+| **`BYE`** | `true` | `0` | `extraRuns` | `0` | `+1` | `0` | `RUN_OUT` |
+| **`LEG_BYE`** | `true` | `0` | `extraRuns` | `0` | `+1` | `0` | `RUN_OUT` |
 
----
-
-## 4. Strike Rotation Rules
-
-1. **Running rotation (during delivery):**
-   - For `NONE`: swap striker/non-striker if `battingRuns % 2 === 1`.
-   - For `WIDE`: swap if `extraRuns % 2 === 1` (e.g., wide + 1 run run → swap).
-   - For `NO_BALL`: swap if `(battingRuns + extraRuns) % 2 === 1`.
-   - For `BYE` / `LEG_BYE`: swap if `extraRuns % 2 === 1`.
-2. **End-of-over rotation:**
-   - When the delivery is **legal** and `legalBalls % 6 === 0` (and innings is not complete): swap striker and non-striker **after** applying running rotation.
-   - Example: batter hits a `1` on ball `0.6` → running swap puts them at non-striker → end-of-over swap puts them back on strike for `1.1`!
-3. **Bowler rotation (in simulator):**
-   - Pick an eligible bowler (`canBowl = true`) different from `previousBowlerId` who has bowled `< 4` overs (T20 max quota per bowler).
+- **Explicit boundaries:** `isBoundary: true` tracks boundary fours (`4`) and sixes (`6`) separately from all-run fours (so running 4 never increments `fours`).
+- **Combined no-ball + bye/leg-bye:** allowed (`byeRuns` or `legByeRuns`, mutually exclusive with `battingRuns > 0`). Byes/leg-byes off a no-ball are **not** charged to the bowler.
+- **Maidens:** awarded on a completed 6-legal-ball over when `batterRuns + wideRuns + noBallPenalty === 0` (byes and leg-byes do **not** break a maiden).
+- **Bowl-credit rule:** `BOWLED`, `CAUGHT`, `LBW`, `STUMPED`, and `HIT_WICKET` credit the bowler; `RUN_OUT` does **not**.
+- **Innings invariant:** `totalRuns === sum(batter.runs) + extras.total`.
 
 ---
 
-## 5. Run Rates & Statistics
+## 3. Overs, Strike Rotation & Free Hits
 
-### Current Run Rate (CRR)
-- If `legalBalls === 0`: `0.00` (avoid division by zero).
-- Otherwise: `(totalRuns * 6) / legalBalls`, rounded to 2 decimal places (`Number(val.toFixed(2))`).
-
-### Required Run Rate (RRR) — Innings 2 Only
-- `runsRemaining = Math.max(0, targetRuns - totalRuns)`
-- `ballsRemaining = maxOvers * 6 - legalBalls`
-- If `inningsNumber !== 2` or `targetRuns === null`: `null`.
-- If `runsRemaining === 0`: `0.00` (target achieved).
-- If `ballsRemaining === 0` and `runsRemaining > 0`: `null` (innings ended).
-- Otherwise: `(runsRemaining * 6) / ballsRemaining`, rounded to 2 decimal places.
-
-### Batting Statistics (per batter)
-- `runs` (`SUM(batting_runs)`)
-- `balls` (count of deliveries where `extraType !== 'WIDE'`)
-- `fours` (count where `batting_runs === 4`)
-- `sixes` (count where `batting_runs === 6`)
-- `strikeRate`: `balls === 0 ? 0 : (runs * 100) / balls` (2 decimal places)
-- `status`: `'NOT_OUT' | 'OUT' | 'YET_TO_BAT'` + dismissal summary string
-
-### Bowling Statistics (per bowler)
-- `legalBalls` → formatted `overs` (`"3.2"`)
-- `maidens`: count of **completed** overs (6 legal balls) bowled by that bowler where `batting_runs + wides + no_balls === 0` (byes/leg-byes don't break a maiden!)
-- `runsConceded`: `SUM(batting_runs)` + `wides` + `no_balls` (excludes byes/leg-byes)
-- `wickets`: count of wickets where `wicket_type !== 'RUN_OUT'`
-- `economy`: `legalBalls === 0 ? 0 : (runsConceded * 6) / legalBalls` (2 decimal places)
+- **Overs:** always derived from integer `legalBalls` (`89` → `"14.5"`, `120` → `"20.0"`). Over numbers for predictions and `over_results` are **1-indexed (`1..20`)**. Physical `deliveryIndexInOver` increments for wides and no-balls as well as legal balls.
+- **Strike rotation:**
+  1. Automatic wide/no-ball penalty runs do **not** rotate strike.
+  2. Odd `completedRuns` (physical crossings; defaults to `0` on boundaries) swaps striker and non-striker.
+  3. On `CAUGHT` (current MCC Law 18.11), the incoming batter always takes the **striker's end** before any end-of-over swap.
+  4. On other dismissals (`RUN_OUT`, etc.), incoming batter replaces the dismissed player's end.
+  5. End-of-over swap happens **after** crossing and wicket placement on the 6th legal ball (unless innings completed).
+- **Free hit (T20):**
+  - `NO_BALL` arms `freeHit = true` for the next delivery.
+  - Subsequent `WIDE` or `NO_BALL` preserves `freeHit = true` (even across over boundaries).
+  - Next legal delivery consumes it (`freeHit = false`).
+  - Only `RUN_OUT` is permitted while `freeHit === true` (`FREE_HIT_RESTRICTION` otherwise).
+  - Resets to `false` when an innings completes.
 
 ---
 
-## 6. Over, Innings & Match Completion
+## 4. Worked Examples
 
-- **Over completed:** occurs when `isLegal === true && legalBalls % 6 === 0`. Returns `{ completedOverNumber, overTotalRuns, actualBucket }` for `over_results` and prediction settlement.
-  - Bucket mapping: `0–5` → `'0-5'`, `6–10` → `'6-10'`, `>= 11` → `'11+'`.
-- **Innings completed** when ANY holds:
-  1. `wickets === maxWickets` (10) — all out
-  2. `legalBalls === maxOvers * 6` (120) — overs completed
-  3. `inningsNumber === 2 && totalRuns >= targetRuns` — chase completed!
-- **Partial final over:** if innings ends with `legalBalls % 6 !== 0`, emit `voidedOverNumber = Math.floor(legalBalls / 6) + 1` so pending predictions for that incomplete over are marked `VOIDED` (0 points).
-- **Match result (upon Innings 2 completion):**
-  - If `innings2.totalRuns >= innings1.totalRuns + 1`: **Team B won by `(10 - innings2.wickets)` wickets** (`(ballsRemaining) balls left`).
-  - Else if `innings2.totalRuns < innings1.totalRuns`: **Team A won by `(innings1.totalRuns - innings2.totalRuns)` runs**.
-  - Else (`innings2.totalRuns === innings1.totalRuns`): **Match Tied**.
+1. **Fair boundary 4 (`0.1`):** `NONE`, `battingRuns: 4, isBoundary: true` → `4/0 (0.1)`, striker `+4` (1 four, 1 ball), bowler `+4` (1 ball), `completedRuns = 0` (no rotation).
+2. **Wide + 1 completed run:** `WIDE`, `additionalRuns: 1` → `+2` team, `+2` bowler, `0` legal balls, `0` balls faced, `deliveryIndexInOver + 1`, `completedRuns = 1` (strike rotates!).
+3. **No-ball + 2 byes:** `NO_BALL`, `byeRuns: 2` → `+3` team (`1nb + 2b`), `+1` bowler (`2b` excluded!), `0` legal balls, `+1` ball faced, `freeHit = true`, strike unchanged (2 physical runs).
+4. **Odd run on 6th legal ball:** `NONE`, `battingRuns: 1` at `0.5` → crossing swaps `A↔B`, then end-of-over swaps `B↔A`, so **A remains on strike** for Over 2 (`1.0`).
+5. **Chase won via wide at `0.1` (target 5, score 4/0):** `WIDE` → `5/0`, `endReason: 'TARGET_REACHED'`, `voidedOver: { overNumber: 1, status: 'VOIDED', actualBucket: null, totalRuns: 5 }`, `WIN_BY_WICKETS (10 wickets, 5 balls left)`.
 
 ---
 
-## 7. Documented Simplifications
+## 5. Run Rates, Over Results & Match Results
 
-To keep the scoring engine clean, minimal, and maintainable without unnecessary complexity:
-1. **No Super Over on tie** — match records `Match Tied` and rolls cleanly into the next cycle.
-2. **No Free Hit after no-ball** — no-ball still adds the 1-run penalty, keeps the ball illegal, credits bat runs, and disallows non-run-out dismissals; free-hit state across subsequent balls is omitted.
-3. **No Retired Hurt / Concussion Sub / DLS / Rain delays** — simulated T20 plays to natural completion.
-4. **No Overthrows / Penalty 5-runs / Dead Ball / Hit Wicket / Obstructing the Field** — dismissal set covers the 5 common types (`BOWLED`, `CAUGHT`, `LBW`, `RUN_OUT`, `STUMPED`).
-5. **Run-out batter crossing simplified** — on a run-out, incoming batter takes the dismissed player's end (modern ICC rule simplified for simulation clarity).
-6. **Toss / XI selection** — simulator uses the seeded 11-player squads for Team A & Team B and alternates who bats first each cycle (or randomizes deterministically).
+- **CRR:** `(totalRuns * 6) / legalBalls` (`null` when `legalBalls === 0`).
+- **RRR:** `(Math.max(0, targetRuns - totalRuns) * 6) / remainingLegalBalls` (`0` when target met, `null` in innings 1 or when 0 balls left).
+- **Strike Rate:** `(runs * 100) / ballsFaced` (`null` when `ballsFaced === 0`).
+- **Economy Rate:** `(runsConceded * 6) / legalBalls` (`null` when `legalBalls === 0`).
+- Rates are returned unrounded internally; `roundRate(value, 2)` applies only at the presentation boundary.
+- **Prediction buckets:** `0–5` → `'0-5'`, `6–10` → `'6-10'`, `>= 11` → `'11+'` (using total team runs including extras). Incomplete final overs emit `status: 'VOIDED'` with `actualBucket: null`.
+- **Match results:** `WIN_BY_RUNS`, `WIN_BY_WICKETS`, `TIE` (only once chasing innings is complete), `IN_PROGRESS`.
+
+---
+
+## 6. Database Field Mapping & Proposed Phase 4 Schema Gaps
+
+Domain outputs map cleanly to `matches`, `match_cycles`, `innings`, `ball_deliveries`, `over_results`, `teams`, and `players`.
+
+> **Sequence rule:** `toSafeSeqNumber(seq)` converts `BIGINT` to JSON-safe JS integer and throws `UNSAFE_INTEGER` outside `0..Number.MAX_SAFE_INTEGER`. Authoritative sequence allocation belongs to Phase 4 PostgreSQL transactions, never to the scoring engine.
+
+### Approved-in-Principle Phase 4 Schema Migration Proposal
+*(Not created or applied in Phase 3; both existing migrations remain untouched. Full DDL spec in [`database-design.md`](./database-design.md) §7.)*
+
+1. **`WicketType` enum:** add `'HIT_WICKET'`.
+2. **`ball_deliveries` extra split:** add `wide_runs`, `no_ball_runs`, `bye_runs`, `leg_bye_runs` (`SMALLINT NOT NULL DEFAULT 0`) with `CHECK (extra_runs = wide_runs + no_ball_runs + bye_runs + leg_bye_runs)`.
+3. **`ball_deliveries.is_boundary` (`BOOLEAN NOT NULL DEFAULT false`):** preserves explicit boundary vs all-run 4 distinction.
+4. **`ball_deliveries.completed_runs` (`SMALLINT NOT NULL DEFAULT 0`) & `incoming_batter_id` (`UUID NULL FK -> players.id`):** enables **lossless deterministic replay** of physical crossings, run-outs, and non-sequential batter entries without guessing.
+5. **`innings.is_free_hit` (`BOOLEAN NOT NULL DEFAULT false`):** O(1) free-hit recovery on simulator restart.
+
+*Note on complexity:* `applyDelivery()` runs in `O(P)` time/memory where `P` is the fixed team roster size (`11` in T20) — constant relative to total match history `N`.
+
+---
+
+## 7. Deliberate Simplifications & Invariants
+
+- **Simplifications:** no Super Over on tie, no DLS / rain delays / retired hurt / concussion subs / mid-over bowler replacement / overthrows / 5-run penalties / DRS.
+- **Engine invariants (`verifyInningsInvariants`):** non-negative counts, bounded wickets/legal balls, `batterRuns + extras.total === totalRuns`, extras breakdown matches total, bowler legal balls & runs reconcile, distinct crease batters, no dismissed batter batting again, completed innings rejects further balls.
+- **DB-enforced invariants (Phase 4+):** authoritative monotonic `seq`, single-leader lease fencing, atomic prediction lock & settlement, cross-table team/player membership checks.
+
+---
+
+## 8. Running Tests
+
+```bash
+npm run test:backend -- src/__tests__/scoring.engine.test.ts src/__tests__/scoring.replay.test.ts
+```

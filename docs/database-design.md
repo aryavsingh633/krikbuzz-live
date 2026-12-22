@@ -283,3 +283,20 @@ erDiagram
 - **Tie-breaking:** higher `points` → more `exact_hits` (10-pt predictions) → fewer `settled_predictions` (better accuracy) → alphabetical `name`.
 - **Cycle-scoped option (`?scope=cycle`):** adds `AND p.match_cycle_id = $currentCycleId`.
 - **Historical retention:** Past `match_cycles`, `innings`, `ball_deliveries`, `over_results`, and `predictions` are **never deleted** during evaluation. Storage growth and safe retention for completed `ai_jobs` are detailed in [`deployment.md`](./deployment.md) §2.
+
+---
+
+## 7. Proposed Phase 4 Forward-Only Schema Migration (Not Yet Applied)
+
+To support **lossless deterministic replay** of the Phase 3 scoring engine and O(1) restart recovery (without modifying either existing Phase 2 migration), propose the following additive migration at the start of Phase 4:
+
+| Target | Column / Enum Change | Type & Default | Constraint / Compatibility |
+|---|---|---|---|
+| `WicketType` enum | Add value `HIT_WICKET` | Enum value | Backwards-compatible; matches MCC Law 35 engine support |
+| `ball_deliveries` | `wide_runs`, `no_ball_runs`, `bye_runs`, `leg_bye_runs` | `SMALLINT NOT NULL DEFAULT 0` | `CHECK (wide_runs >= 0 AND no_ball_runs >= 0 AND bye_runs >= 0 AND leg_bye_runs >= 0 AND extra_runs = wide_runs + no_ball_runs + bye_runs + leg_bye_runs)` |
+| `ball_deliveries` | `is_boundary` | `BOOLEAN NOT NULL DEFAULT false` | Distinguishes boundary 4s from rare all-run 4s |
+| `ball_deliveries` | `completed_runs` | `SMALLINT NOT NULL DEFAULT 0` | `CHECK (completed_runs >= 0)` — preserves physical crossings for lossless run-out/wide replay |
+| `ball_deliveries` | `incoming_batter_id` | `UUID NULL` | `FK -> players.id ON DELETE RESTRICT`; `CHECK ((is_wicket = false AND incoming_batter_id IS NULL) OR (is_wicket = true))` (null allowed on 10th wicket / innings end) |
+| `innings` | `is_free_hit` | `BOOLEAN NOT NULL DEFAULT false` | O(1) free-hit state on restart recovery (also replayable from `ball_deliveries`) |
+
+*Impact on official API contracts:* **Zero breaking changes** — all additions are internal persistence columns/enum extensions; official JSON fields remain unchanged.
