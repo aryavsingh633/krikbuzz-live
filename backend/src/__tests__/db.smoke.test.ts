@@ -1,19 +1,12 @@
-import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { parseEnv } from '../config/env.js';
 import { createDatabase, type DatabaseHandle } from '../db/prisma.js';
+import { getTestDatabaseUrl } from './test-db.js';
 
-describe('PostgreSQL connectivity smoke test', () => {
+describe('PostgreSQL connectivity smoke test (krikbuzz_test)', () => {
   let db: DatabaseHandle;
 
   beforeAll(() => {
-    const envPath = resolve(import.meta.dirname, '../../.env');
-    if (!process.env.DATABASE_URL && existsSync(envPath) && typeof process.loadEnvFile === 'function') {
-      process.loadEnvFile(envPath);
-    }
-    const env = parseEnv(process.env);
-    db = createDatabase(env.databaseUrl);
+    db = createDatabase(getTestDatabaseUrl());
   });
 
   afterAll(async () => {

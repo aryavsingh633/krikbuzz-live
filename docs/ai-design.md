@@ -55,6 +55,7 @@
   UPDATE ai_jobs
   SET status = 'PROCESSING',
       worker_id = $workerId,
+      fencing_epoch = fencing_epoch + 1,
       lease_until = NOW() + INTERVAL '60 seconds',
       attempts = attempts + 1
   WHERE id IN (
@@ -77,7 +78,7 @@
 - **Step 3 — Idempotent persistence tx (short tx):**
   - For each valid `(seq, commentary)` line matching a claimed job:
     - Insert into `ai_commentary` (`ON CONFLICT (match_id, seq) DO NOTHING`).
-    - Mark `ai_jobs` row `DONE`, `lease_until = NULL`, `completed_at = NOW()` **only `WHERE id = $id AND worker_id = $workerId`** (prevents a slow stale worker from overwriting a recovered job!).
+    - Mark `ai_jobs` row `DONE`, `lease_until = NULL`, `completed_at = NOW()` **only `WHERE id = $id AND worker_id = $workerId AND fencing_epoch = $epoch AND status = 'PROCESSING'`** (prevents a slow stale worker from overwriting a reclaimed job — even if the same `worker_id` reclaimed it!).
   - For any `seq` missing/invalid in the batch response (or full batch failure):
     - If `attempts < max_attempts`: reset `status = 'PENDING'`, `worker_id = NULL`, `lease_until = NULL`, `run_after = NOW() + backoff`, truncated `last_error`.
     - If `attempts >= max_attempts`: mark `status = 'FAILED'` (visible in logs/ops monitoring; never silently dropped!).

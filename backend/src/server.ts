@@ -2,11 +2,18 @@ import { createServer } from 'node:http';
 import { createApp } from './app.js';
 import { parseEnv } from './config/env.js';
 import { createDatabase } from './db/prisma.js';
+import { createAuthRateLimiter } from './middleware/auth-rate-limit.js';
 
 async function main() {
   const env = parseEnv(process.env);
   const db = createDatabase(env.databaseUrl);
-  const app = createApp();
+  const rateLimiter = createAuthRateLimiter({
+    windowMs: env.authRateLimitWindowMs,
+    maxIpRequests: env.authRateLimitMaxIp,
+    maxLoginAccountRequests: env.authRateLimitMaxLoginAccount,
+    maxConcurrentAuthOps: env.authMaxConcurrentBcrypt,
+  });
+  const app = createApp({ prisma: db.prisma, env, rateLimiter });
   const server = createServer(app);
 
   let isShuttingDown = false;
@@ -22,6 +29,7 @@ async function main() {
     }, 10_000);
     forceExitTimer.unref();
 
+    rateLimiter.close();
     server.close(async (closeErr) => {
       if (closeErr) {
         console.error('[server] Error closing HTTP server:', closeErr.message);

@@ -2,8 +2,8 @@
 
 A mobile-first, real-time cricket match centre with live ball-by-ball updates, fan predictions, moderation-backed chat, and grounded AI commentary (India AI Open Round 2 — Full Stack Developer: Build).
 
-> **Current Status:** Phase 1 complete (project initialization and local development environment).
-> Authentication, database business models, cricket scoring, simulator, WebSockets, predictions, chat, and AI features are planned for Phases 2–8.
+> **Current Status:** Phase 2 complete (PostgreSQL core schema, initial migration, JWT + bcrypt authentication, RBAC middleware, auth rate limiting, admin initialization CLI, and minimal `/login` & `/signup` pages).
+> Cricket scoring engine, always-live simulator, WebSockets, predictions, chat, and AI features are planned for Phases 3–8.
 > Future `demo` match data (T20, India vs Australia) will be explicitly labeled as **simulated**.
 
 ---
@@ -11,7 +11,7 @@ A mobile-first, real-time cricket match centre with live ball-by-ball updates, f
 ## Technology Stack
 
 - **Frontend:** React 19, Vite, TypeScript (strict), Tailwind CSS v4, React Router DOM
-- **Backend:** Node.js 22+, Express 5, TypeScript (strict)
+- **Backend:** Node.js 22+, Express 5, TypeScript (strict), `bcrypt`, `jsonwebtoken`
 - **Database:** PostgreSQL 16 (Docker Compose), Prisma ORM 7 (`@prisma/adapter-pg` + `pg`)
 - **Testing:** Vitest, native `fetch`
 - **Tooling:** npm workspaces (single lockfile), ESLint
@@ -55,13 +55,41 @@ Check container status:
 npm run db:status
 ```
 
-### 4. Validate and generate Prisma client
+### 4. Generate a JWT secret and configure `backend/.env`
+Generate a cryptographically random 48-byte secret:
 ```bash
+node -e "console.log(require('crypto').randomBytes(48).toString('base64'))"
+```
+Paste the result into `JWT_SECRET` inside `backend/.env` (minimum 32 bytes required).
+
+Key authentication environment variables:
+- `JWT_SECRET`, `JWT_EXPIRES_IN` (`24h`), `JWT_ISSUER` (`krikbuzz-live`), `JWT_AUDIENCE` (`krikbuzz-live-api`)
+- `BCRYPT_ROUNDS` (`12` default; tune on target EC2 CPU)
+- `TRUST_PROXY` (`false` locally so forged `X-Forwarded-For` headers are ignored; set `1` behind a single Nginx proxy in production)
+- `AUTH_RATE_LIMIT_WINDOW_MS` (`60000`), `AUTH_RATE_LIMIT_MAX_IP` (`20`), `AUTH_RATE_LIMIT_MAX_LOGIN_ACCOUNT` (`10`), `AUTH_MAX_CONCURRENT_BCRYPT` (`8`)
+- `TEST_DATABASE_URL` (separate local database ending in `_test`, e.g., `krikbuzz_test`)
+
+### 5. Create the test database, apply migrations & generate Prisma client
+```bash
+# Once: create separate local test database (never run integration tests against krikbuzz_dev)
+docker exec krikbuzz-postgres createdb -U krikbuzz krikbuzz_test
+
+# Apply versioned migrations to dev and test databases
+# (Currently: 20261222133802_init_core_schema, 20261222134948_harden_fks_and_ai_job_fencing)
+npm run prisma:migrate:deploy --workspace=backend
+DATABASE_URL="postgresql://krikbuzz:<password>@127.0.0.1:5434/krikbuzz_test?schema=public" npm run prisma:migrate:deploy --workspace=backend
+
 npm run prisma:validate
 npm run prisma:generate
 ```
 
-### 5. Start the development servers
+### 6. Optional: Initialize an ADMIN account
+Public signup **always** assigns `FAN`. To create an `ADMIN` account safely (no auto-promotion of `FAN`, no silent password overwrite):
+```bash
+ADMIN_EMAIL="admin@example.com" ADMIN_NAME="Match Admin" ADMIN_PASSWORD="your-strong-password" npm run admin:init --workspace=backend
+```
+
+### 7. Start the development servers
 Run both backend (`http://127.0.0.1:4000`) and frontend (`http://localhost:5173`):
 ```bash
 npm run dev
@@ -84,10 +112,33 @@ The frontend calls relative `/api/health`; Vite proxies `/api` requests to `http
 | `curl http://127.0.0.1:4000/api/health` | Returns `{"status":"ok"}` (`HTTP 200`) |
 | `npm run typecheck` | Strict TypeScript checks for backend and frontend |
 | `npm run lint` | ESLint checks for backend and frontend |
-| `npm test` | Runs Vitest tests (API health/env/DB smoke + frontend health helper) |
+| `POST /api/auth/signup` | Creates `FAN` user, returns `201` `{ token, user }` |
+| `POST /api/auth/login` | Verifies credentials, returns `200` `{ token, user }` |
+| `GET /api/auth/me` | Bearer-protected profile check (`Authorization: Bearer <token>`) |
+| `npm run test` | Runs all backend (unit + `krikbuzz_test` integration) & frontend Vitest tests |
 | `npm run build` | Compiles backend (`backend/dist/`) and bundles frontend (`frontend/dist/`) |
 | `npm run prisma:validate` | Validates Prisma schema configuration |
 | `npm run prisma:generate` | Generates Prisma Client into `backend/src/generated/prisma/` |
+
+---
+
+## Authentication & Authorization Notes
+
+- **Bearer tokens:** Send `Authorization: Bearer <jwt>` on protected endpoints.
+- **Role enforcement:** `authenticate` loads the user's current role from PostgreSQL on every request, so revoked admin privileges and deleted accounts take effect immediately.
+- **Rate limiting:** In-memory rolling windows cap auth requests per IP and per normalized login email plus concurrent bcrypt work, returning `HTTP 429` with `Retry-After`. Distributed rate limiting belongs to Phase 12 (G1 multi-instance scaling).
+- **Frontend token storage:** JWTs are held **in React memory only** (not `localStorage`), minimizing persistent token exposure. Refreshing the browser clears the session and requires signing in again.
+
+Example signup / login:
+```bash
+curl -X POST http://127.0.0.1:4000/api/auth/signup \
+  -H "Content-Type: application/json" \
+  -d '{"email":"fan@example.com","password":"StrongPassword123","name":"Cricket Fan"}'
+
+curl -X POST http://127.0.0.1:4000/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"fan@example.com","password":"StrongPassword123"}'
+```
 
 ---
 

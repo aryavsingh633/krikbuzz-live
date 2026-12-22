@@ -1,6 +1,7 @@
-// Krikbuzz Live — Prisma Schema (Phase 1 Foundation)
-// Application tables (users, teams, matches, cycles, innings, deliveries, etc.)
-// and initial migrations are intentionally deferred to Phase 2.
+// Krikbuzz Live — Core Database Schema (Phase 2)
+// Authoritative conceptual design: docs/database-design.md
+// Optional G2 innings_summaries table is intentionally deferred to Phase 12.
+// Additional CHECK constraints and the partial ai_jobs index are added in the SQL migration.
 
 generator client {
   provider = "prisma-client"
@@ -9,4 +10,390 @@ generator client {
 
 datasource db {
   provider = "postgresql"
+}
+
+enum Role {
+  FAN
+  ADMIN
+}
+
+enum PlayerRole {
+  BATTER
+  BOWLER
+  ALL_ROUNDER
+  WK
+}
+
+enum CycleStatus {
+  LIVE
+  COMPLETED
+}
+
+enum InningsStatus {
+  LIVE
+  COMPLETED
+}
+
+enum ExtraType {
+  NONE
+  WIDE
+  NO_BALL
+  BYE
+  LEG_BYE
+}
+
+enum WicketType {
+  BOWLED
+  CAUGHT
+  LBW
+  RUN_OUT
+  STUMPED
+}
+
+enum OverResultStatus {
+  COMPLETED
+  VOIDED
+}
+
+enum PredictionBucket {
+  BUCKET_0_5  @map("0-5")
+  BUCKET_6_10 @map("6-10")
+  BUCKET_11P  @map("11+")
+}
+
+enum PredictionStatus {
+  PENDING
+  SETTLED
+  VOIDED
+}
+
+enum ModerationStatus {
+  APPROVED
+}
+
+enum AiJobType {
+  COMMENTARY
+  INNINGS_SUMMARY
+}
+
+enum AiJobStatus {
+  PENDING
+  PROCESSING
+  DONE
+  FAILED
+}
+
+/// Application user account. Public signup always assigns Role.FAN server-side.
+/// Email is stored lowercased and trimmed (enforced by both app logic and DB CHECK constraint).
+model User {
+  id           String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email        String        @unique @db.VarChar(255)
+  passwordHash String        @map("password_hash")
+  name         String        @db.VarChar(100)
+  role         Role          @default(FAN)
+  createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  predictions  Prediction[]
+  chatMessages ChatMessage[]
+
+  @@map("users")
+}
+
+model Team {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code      String   @unique @db.VarChar(10)
+  name      String   @db.VarChar(100)
+  shortName String   @map("short_name") @db.VarChar(30)
+
+  players            Player[]
+  matchesAsTeamA     Match[]      @relation("TeamAMatches")
+  matchesAsTeamB     Match[]      @relation("TeamBMatches")
+  tossWins           MatchCycle[] @relation("TossWinnerCycles")
+  battingFirstCycles MatchCycle[] @relation("BattingFirstCycles")
+  wonCycles          MatchCycle[] @relation("WinnerCycles")
+  battingInnings     Innings[]    @relation("BattingTeamInnings")
+  bowlingInnings     Innings[]    @relation("BowlingTeamInnings")
+
+  @@map("teams")
+}
+
+model Player {
+  id           String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  teamId       String     @map("team_id") @db.Uuid
+  name         String     @db.VarChar(100)
+  role         PlayerRole
+  battingOrder Int        @map("batting_order") @db.SmallInt
+  canBowl      Boolean    @default(false) @map("can_bowl")
+
+  team                 Team           @relation(fields: [teamId], references: [id], onDelete: Restrict)
+  strikerInnings       Innings[]      @relation("StrikerInnings")
+  nonStrikerInnings    Innings[]      @relation("NonStrikerInnings")
+  currentBowlerInnings Innings[]      @relation("CurrentBowlerInnings")
+  prevBowlerInnings    Innings[]      @relation("PreviousBowlerInnings")
+  battedDeliveries     BallDelivery[] @relation("BatterDeliveries")
+  nonStrikerDeliveries BallDelivery[] @relation("NonStrikerDeliveries")
+  bowledDeliveries     BallDelivery[] @relation("BowlerDeliveries")
+  dismissedDeliveries  BallDelivery[] @relation("DismissedDeliveries")
+
+  @@unique([teamId, battingOrder])
+  @@map("players")
+}
+
+/// Permanent match container (id = "demo" for the evaluator demo match).
+/// lastSeq is monotonically increasing across all cycles and must NEVER be reset.
+/// BigInt avoids 32-bit overflow while JSON serialization converts values safely within JS MAX_SAFE_INTEGER.
+model Match {
+  id             String   @id @db.VarChar(64)
+  title          String   @db.VarChar(120)
+  isSimulated    Boolean  @default(true) @map("is_simulated")
+  teamAId        String   @map("team_a_id") @db.Uuid
+  teamBId        String   @map("team_b_id") @db.Uuid
+  maxOvers       Int      @default(20) @map("max_overs") @db.SmallInt
+  lastSeq        BigInt   @default(0) @map("last_seq")
+  currentCycleId String?  @map("current_cycle_id") @db.Uuid
+  simEnabled     Boolean  @default(true) @map("sim_enabled")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  teamA        Team            @relation("TeamAMatches", fields: [teamAId], references: [id], onDelete: Restrict)
+  teamB        Team            @relation("TeamBMatches", fields: [teamBId], references: [id], onDelete: Restrict)
+  // Composite FK (with MatchCycle's UNIQUE[id, matchId]) ensures currentCycleId
+  // can never point to a cycle belonging to a different Match (NULL allowed via MATCH SIMPLE).
+  currentCycle MatchCycle?     @relation("ActiveCycle", fields: [currentCycleId, id], references: [id, matchId], onDelete: Restrict)
+  cycles       MatchCycle[]    @relation("MatchCycles")
+  lease        SimulatorLease?
+  deliveries   BallDelivery[]
+  predictions  Prediction[]
+  chatMessages ChatMessage[]
+  commentaries AiCommentary[]
+
+  @@map("matches")
+}
+
+/// Single-leader lease with monotonic fencing epoch preventing split-brain simulator commits.
+model SimulatorLease {
+  matchId      String   @id @map("match_id") @db.VarChar(64)
+  ownerId      String   @map("owner_id") @db.VarChar(64)
+  fencingEpoch BigInt   @default(0) @map("fencing_epoch")
+  leaseUntil   DateTime @map("lease_until") @db.Timestamptz(6)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  match Match @relation(fields: [matchId], references: [id], onDelete: Restrict)
+
+  @@map("simulator_leases")
+}
+
+/// Individual simulated match cycle (1, 2, 3...) under a permanent Match record.
+/// Composite unique [id, matchId] allows child tables to enforce match consistency via foreign keys.
+model MatchCycle {
+  id                   String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  matchId              String      @map("match_id") @db.VarChar(64)
+  cycleNumber          Int         @map("cycle_number")
+  status               CycleStatus
+  currentInningsNumber Int         @default(1) @map("current_innings_number") @db.SmallInt
+  tossWinnerTeamId     String      @map("toss_winner_team_id") @db.Uuid
+  battingFirstTeamId   String      @map("batting_first_team_id") @db.Uuid
+  winnerTeamId         String?     @map("winner_team_id") @db.Uuid
+  resultSummary        String?     @map("result_summary") @db.VarChar(200)
+  startedAt            DateTime    @default(now()) @map("started_at") @db.Timestamptz(6)
+  completedAt          DateTime?   @map("completed_at") @db.Timestamptz(6)
+
+  match            Match          @relation("MatchCycles", fields: [matchId], references: [id], onDelete: Restrict)
+  activeForMatches Match[]        @relation("ActiveCycle")
+  tossWinnerTeam   Team           @relation("TossWinnerCycles", fields: [tossWinnerTeamId], references: [id], onDelete: Restrict)
+  battingFirstTeam Team           @relation("BattingFirstCycles", fields: [battingFirstTeamId], references: [id], onDelete: Restrict)
+  winnerTeam       Team?          @relation("WinnerCycles", fields: [winnerTeamId], references: [id], onDelete: Restrict)
+  innings          Innings[]
+  deliveries       BallDelivery[]
+  overResults      OverResult[]
+  predictions      Prediction[]
+
+  @@unique([matchId, cycleNumber])
+  @@unique([id, matchId])
+  @@map("match_cycles")
+}
+
+/// One innings (1 or 2) inside a MatchCycle.
+/// Composite unique [id, matchCycleId, inningsNumber] lets deliveries & over results prove consistency.
+model Innings {
+  id               String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  matchCycleId     String        @map("match_cycle_id") @db.Uuid
+  inningsNumber    Int           @map("innings_number") @db.SmallInt
+  battingTeamId    String        @map("batting_team_id") @db.Uuid
+  bowlingTeamId    String        @map("bowling_team_id") @db.Uuid
+  status           InningsStatus
+  totalRuns        Int           @default(0) @map("total_runs")
+  wickets          Int           @default(0) @db.SmallInt
+  legalBalls       Int           @default(0) @map("legal_balls")
+  extrasTotal      Int           @default(0) @map("extras_total")
+  wides            Int           @default(0)
+  noBalls          Int           @default(0) @map("no_balls")
+  byes             Int           @default(0)
+  legByes          Int           @default(0) @map("leg_byes")
+  targetRuns       Int?          @map("target_runs")
+  strikerId        String?       @map("striker_id") @db.Uuid
+  nonStrikerId     String?       @map("non_striker_id") @db.Uuid
+  currentBowlerId  String?       @map("current_bowler_id") @db.Uuid
+  previousBowlerId String?       @map("previous_bowler_id") @db.Uuid
+  completedAt      DateTime?     @map("completed_at") @db.Timestamptz(6)
+
+  matchCycle     MatchCycle     @relation(fields: [matchCycleId], references: [id], onDelete: Restrict)
+  battingTeam    Team           @relation("BattingTeamInnings", fields: [battingTeamId], references: [id], onDelete: Restrict)
+  bowlingTeam    Team           @relation("BowlingTeamInnings", fields: [bowlingTeamId], references: [id], onDelete: Restrict)
+  striker        Player?        @relation("StrikerInnings", fields: [strikerId], references: [id], onDelete: Restrict)
+  nonStriker     Player?        @relation("NonStrikerInnings", fields: [nonStrikerId], references: [id], onDelete: Restrict)
+  currentBowler  Player?        @relation("CurrentBowlerInnings", fields: [currentBowlerId], references: [id], onDelete: Restrict)
+  previousBowler Player?        @relation("PreviousBowlerInnings", fields: [previousBowlerId], references: [id], onDelete: Restrict)
+  deliveries     BallDelivery[]
+  overResults    OverResult[]
+
+  @@unique([matchCycleId, inningsNumber])
+  @@unique([id, matchCycleId, inningsNumber])
+  @@map("innings")
+}
+
+/// Immutable persisted ball-by-ball event.
+/// Composite FKs guarantee match/cycle/innings consistency at the PostgreSQL level.
+model BallDelivery {
+  id                  String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  matchId             String      @map("match_id") @db.VarChar(64)
+  matchCycleId        String      @map("match_cycle_id") @db.Uuid
+  inningsId           String      @map("innings_id") @db.Uuid
+  seq                 BigInt
+  inningsNumber       Int         @map("innings_number") @db.SmallInt
+  overNumber          Int         @map("over_number") @db.SmallInt
+  legalBallInOver     Int         @map("legal_ball_in_over") @db.SmallInt
+  deliveryIndexInOver Int         @map("delivery_index_in_over") @db.SmallInt
+  isLegal             Boolean     @map("is_legal")
+  batterId            String      @map("batter_id") @db.Uuid
+  nonStrikerId        String      @map("non_striker_id") @db.Uuid
+  bowlerId            String      @map("bowler_id") @db.Uuid
+  battingRuns         Int         @default(0) @map("batting_runs") @db.SmallInt
+  extraType           ExtraType   @default(NONE) @map("extra_type")
+  extraRuns           Int         @default(0) @map("extra_runs") @db.SmallInt
+  totalRuns           Int         @map("total_runs") @db.SmallInt
+  isWicket            Boolean     @default(false) @map("is_wicket")
+  wicketType          WicketType? @map("wicket_type")
+  dismissedPlayerId   String?     @map("dismissed_player_id") @db.Uuid
+  scoreRunsAfter      Int         @map("score_runs_after")
+  scoreWicketsAfter   Int         @map("score_wickets_after") @db.SmallInt
+  legalBallsAfter     Int         @map("legal_balls_after")
+  eventCode           String      @map("event_code") @db.VarChar(16)
+  description         String      @db.VarChar(180)
+  createdAt           DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  match           Match         @relation(fields: [matchId], references: [id], onDelete: Restrict)
+  matchCycle      MatchCycle    @relation(fields: [matchCycleId, matchId], references: [id, matchId], onDelete: Restrict)
+  innings         Innings       @relation(fields: [inningsId, matchCycleId, inningsNumber], references: [id, matchCycleId, inningsNumber], onDelete: Restrict)
+  batter          Player        @relation("BatterDeliveries", fields: [batterId], references: [id], onDelete: Restrict)
+  nonStriker      Player        @relation("NonStrikerDeliveries", fields: [nonStrikerId], references: [id], onDelete: Restrict)
+  bowler          Player        @relation("BowlerDeliveries", fields: [bowlerId], references: [id], onDelete: Restrict)
+  dismissedPlayer Player?       @relation("DismissedDeliveries", fields: [dismissedPlayerId], references: [id], onDelete: Restrict)
+  commentary      AiCommentary?
+
+  @@unique([matchId, seq])
+  @@unique([id, matchId, seq])
+  @@unique([inningsId, overNumber, deliveryIndexInOver])
+  @@map("ball_deliveries")
+}
+
+/// Idempotent settlement anchor for a completed or voided over.
+model OverResult {
+  id            String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  inningsId     String            @map("innings_id") @db.Uuid
+  matchCycleId  String            @map("match_cycle_id") @db.Uuid
+  inningsNumber Int               @map("innings_number") @db.SmallInt
+  overNumber    Int               @map("over_number") @db.SmallInt
+  status        OverResultStatus
+  totalRuns     Int               @map("total_runs")
+  actualBucket  PredictionBucket? @map("actual_bucket")
+  settledAt     DateTime          @default(now()) @map("settled_at") @db.Timestamptz(6)
+
+  matchCycle MatchCycle @relation(fields: [matchCycleId], references: [id], onDelete: Restrict)
+  innings    Innings    @relation(fields: [inningsId, matchCycleId, inningsNumber], references: [id, matchCycleId, inningsNumber], onDelete: Restrict)
+
+  @@unique([inningsId, overNumber])
+  @@map("over_results")
+}
+
+/// Fan over run-bucket prediction scoped to a specific MatchCycle.
+/// Unique constraint enforces at most one prediction per user per over per cycle.
+model Prediction {
+  id            String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  matchId       String           @map("match_id") @db.VarChar(64)
+  matchCycleId  String           @map("match_cycle_id") @db.Uuid
+  userId        String           @map("user_id") @db.Uuid
+  inningsNumber Int              @map("innings_number") @db.SmallInt
+  overNumber    Int              @map("over_number") @db.SmallInt
+  bucket        PredictionBucket
+  pointsAwarded Int?             @map("points_awarded") @db.SmallInt
+  status        PredictionStatus @default(PENDING)
+  createdAt     DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  settledAt     DateTime?        @map("settled_at") @db.Timestamptz(6)
+
+  match      Match      @relation(fields: [matchId], references: [id], onDelete: Restrict)
+  matchCycle MatchCycle @relation(fields: [matchCycleId, matchId], references: [id, matchId], onDelete: Restrict)
+  user       User       @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, matchCycleId, inningsNumber, overNumber])
+  @@index([matchCycleId, inningsNumber, overNumber, status])
+  @@index([matchId, status, userId])
+  @@map("predictions")
+}
+
+/// Moderation-approved persistent fan chat messages. Rejected (422) messages are never stored.
+model ChatMessage {
+  id               String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  matchId          String           @map("match_id") @db.VarChar(64)
+  userId           String           @map("user_id") @db.Uuid
+  text             String           @db.VarChar(500)
+  moderationStatus ModerationStatus @default(APPROVED) @map("moderation_status")
+  createdAt        DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  match Match @relation(fields: [matchId], references: [id], onDelete: Restrict)
+  user  User  @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([matchId, createdAt(sort: Desc)])
+  @@map("chat_messages")
+}
+
+/// Exactly one validated AI commentary line per persisted ball delivery.
+/// Composite FK binds commentary directly to the matching (ballDeliveryId, matchId, seq).
+model AiCommentary {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  matchId        String   @map("match_id") @db.VarChar(64)
+  seq            BigInt
+  ballDeliveryId String   @unique @map("ball_delivery_id") @db.Uuid
+  text           String   @db.VarChar(300)
+  model          String   @db.VarChar(100)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  match        Match        @relation(fields: [matchId], references: [id], onDelete: Restrict)
+  ballDelivery BallDelivery @relation(fields: [ballDeliveryId, matchId, seq], references: [id, matchId, seq], onDelete: Restrict)
+
+  @@unique([matchId, seq])
+  @@unique([ballDeliveryId, matchId, seq])
+  @@map("ai_commentary")
+}
+
+/// Persistent PostgreSQL-backed async AI job queue.
+/// workerId + monotonically increasing fencingEpoch + leaseUntil prevent stale workers
+/// from overwriting reclaimed jobs — even when the same workerId reclaims after expiry.
+model AiJob {
+  id           String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  jobType      AiJobType   @map("job_type")
+  dedupeKey    String      @unique @map("dedupe_key") @db.VarChar(128)
+  payload      Json        @db.JsonB
+  status       AiJobStatus @default(PENDING)
+  attempts     Int         @default(0) @db.SmallInt
+  maxAttempts  Int         @default(4) @map("max_attempts") @db.SmallInt
+  runAfter     DateTime    @default(now()) @map("run_after") @db.Timestamptz(6)
+  workerId     String?     @map("worker_id") @db.VarChar(64)
+  fencingEpoch BigInt      @default(0) @map("fencing_epoch")
+  leaseUntil   DateTime?   @map("lease_until") @db.Timestamptz(6)
+  lastError    String?     @map("last_error")
+  createdAt    DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  completedAt  DateTime?   @map("completed_at") @db.Timestamptz(6)
+
+  @@map("ai_jobs")
 }

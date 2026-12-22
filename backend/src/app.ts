@@ -1,11 +1,41 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
+import type { AppEnv } from './config/env.js';
+import type { PrismaClient } from './generated/prisma/client.js';
+import {
+  createAuthRateLimiter,
+  type AuthRateLimiter,
+} from './middleware/auth-rate-limit.js';
+import { createAuthenticate } from './middleware/authenticate.js';
+import { createAuthRouter } from './modules/auth/auth.routes.js';
+import { createAuthService } from './modules/auth/auth.service.js';
+import { AppError } from './utils/errors.js';
+
+export interface CreateAppOptions {
+  prisma?: PrismaClient;
+  env?: Pick<
+    AppEnv,
+    | 'jwtSecret'
+    | 'jwtExpiresIn'
+    | 'jwtIssuer'
+    | 'jwtAudience'
+    | 'bcryptRounds'
+    | 'trustProxy'
+    | 'authRateLimitWindowMs'
+    | 'authRateLimitMaxIp'
+    | 'authRateLimitMaxLoginAccount'
+    | 'authMaxConcurrentBcrypt'
+  >;
+  rateLimiter?: AuthRateLimiter;
+}
 
 /**
  * Builds the Express app without calling app.listen() so automated tests
  * can mount isolated HTTP servers on ephemeral ports.
  */
-export function createApp() {
+export function createApp(options: CreateAppOptions = {}) {
   const app = express();
+  // Default false blocks spoofed X-Forwarded-For headers; enable explicit hop count behind Nginx.
+  app.set('trust proxy', options.env?.trustProxy ?? false);
 
   // Bound JSON payloads to reduce accidental memory abuse.
   app.use(express.json({ limit: '64kb' }));
@@ -15,13 +45,51 @@ export function createApp() {
     res.status(200).json({ status: 'ok' });
   });
 
+  if (options.prisma && options.env) {
+    const jwtConfig = {
+      secret: options.env.jwtSecret,
+      expiresIn: options.env.jwtExpiresIn,
+      issuer: options.env.jwtIssuer,
+      audience: options.env.jwtAudience,
+    };
+    const authService = createAuthService(
+      options.prisma,
+      jwtConfig,
+      options.env.bcryptRounds,
+    );
+    const authenticate = createAuthenticate(options.prisma, jwtConfig);
+    const rateLimiter =
+      options.rateLimiter ??
+      createAuthRateLimiter({
+        windowMs: options.env.authRateLimitWindowMs,
+        maxIpRequests: options.env.authRateLimitMaxIp,
+        maxLoginAccountRequests: options.env.authRateLimitMaxLoginAccount,
+        maxConcurrentAuthOps: options.env.authMaxConcurrentBcrypt,
+      });
+
+    app.use(
+      '/api/auth',
+      createAuthRouter({
+        authService,
+        authenticate,
+        signupRateLimit: rateLimiter.signup,
+        loginRateLimit: rateLimiter.login,
+      }),
+    );
+  }
+
   // Explicit 404 for unknown routes.
   app.use((_req: Request, res: Response) => {
     res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   });
 
-  // Centralized safe error handler (handles malformed JSON without leaking internals).
+  // Centralized safe error handler — never leaks stack traces, SQL errors, or secrets.
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof AppError) {
+      res.status(err.statusCode).json({ error: err.message, code: err.code });
+      return;
+    }
+
     if (
       typeof err === 'object' &&
       err !== null &&

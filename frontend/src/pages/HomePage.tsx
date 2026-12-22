@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { useAuth } from '../context/AuthContext';
 import { checkBackendHealth } from '../lib/health';
 
 type HealthState =
@@ -7,6 +9,7 @@ type HealthState =
   | { status: 'error'; message: string };
 
 export function HomePage() {
+  const { user, isAuthenticated, logout } = useAuth();
   const [health, setHealth] = useState<HealthState>({ status: 'loading' });
   const activeRequestRef = useRef<AbortController | null>(null);
 
@@ -53,10 +56,47 @@ export function HomePage() {
     <div className="min-h-screen bg-slate-950 text-slate-100">
       <main className="mx-auto flex min-h-screen max-w-3xl flex-col justify-center px-4 py-12 sm:px-6">
         <header className="space-y-4">
-          <div className="inline-flex items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-300">
-            <span>Phase 1</span>
-            <span aria-hidden="true">·</span>
-            <span>Foundation Ready</span>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="inline-flex items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-300">
+              <span>Phase 2</span>
+              <span aria-hidden="true">·</span>
+              <span>Database & Auth Ready</span>
+            </div>
+
+            <nav aria-label="Account" className="flex items-center gap-2 text-sm">
+              {isAuthenticated && user ? (
+                <>
+                  <span className="text-slate-300">
+                    {user.name}{' '}
+                    <span className="rounded bg-slate-800 px-1.5 py-0.5 text-xs font-medium text-emerald-300">
+                      {user.role}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={logout}
+                    className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700 focus-visible:outline-2 focus-visible:outline-emerald-400"
+                  >
+                    Sign out
+                  </button>
+                </>
+              ) : (
+                <>
+                  <Link
+                    to="/login"
+                    className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700 focus-visible:outline-2 focus-visible:outline-emerald-400"
+                  >
+                    Sign in
+                  </Link>
+                  <Link
+                    to="/signup"
+                    className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-emerald-400"
+                  >
+                    Create account
+                  </Link>
+                </>
+              )}
+            </nav>
           </div>
 
           <h1 className="text-4xl font-bold tracking-tight text-white sm:text-5xl">

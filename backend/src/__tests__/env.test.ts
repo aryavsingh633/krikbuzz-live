@@ -1,57 +1,99 @@
 import { describe, expect, it } from 'vitest';
 import { parseEnv } from '../config/env.js';
 
+const VALID_SECRET = 'test-secret-with-more-than-thirty-two-bytes-123456';
+
 describe('parseEnv', () => {
   it('accepts valid environment configuration', () => {
     const env = parseEnv({
       NODE_ENV: 'development',
       PORT: '4000',
       DATABASE_URL: 'postgresql://user:pass@127.0.0.1:5434/krikbuzz_dev?schema=public',
-    });
-
-    expect(env).toStrictEqual({
-      nodeEnv: 'development',
-      port: 4000,
-      databaseUrl: 'postgresql://user:pass@127.0.0.1:5434/krikbuzz_dev?schema=public',
-    });
-  });
-
-  it('applies safe defaults for NODE_ENV and PORT when omitted', () => {
-    const env = parseEnv({
-      DATABASE_URL: 'postgres://user:pass@localhost:5434/krikbuzz_dev',
+      JWT_SECRET: VALID_SECRET,
     });
 
     expect(env.nodeEnv).toBe('development');
     expect(env.port).toBe(4000);
+    expect(env.bcryptRounds).toBe(12);
+    expect(env.trustProxy).toBe(false);
+    expect(env.jwtIssuer).toBe('krikbuzz-live');
+    expect(env.jwtAudience).toBe('krikbuzz-live-api');
   });
 
   it('rejects missing DATABASE_URL', () => {
-    expect(() => parseEnv({ NODE_ENV: 'test', PORT: '4000' })).toThrow(
-      /DATABASE_URL is required/,
-    );
+    expect(() =>
+      parseEnv({ NODE_ENV: 'test', PORT: '4000', JWT_SECRET: VALID_SECRET }),
+    ).toThrow(/DATABASE_URL is required/);
   });
 
   it('rejects non-postgresql DATABASE_URL protocol', () => {
     expect(() =>
-      parseEnv({ DATABASE_URL: 'mysql://user:pass@localhost:3306/db' }),
+      parseEnv({
+        DATABASE_URL: 'mysql://user:pass@localhost:3306/db',
+        JWT_SECRET: VALID_SECRET,
+      }),
     ).toThrow(/postgresql:\/\/ or postgres:\/\//);
   });
 
-  it('rejects out-of-range PORT', () => {
+  it('rejects missing or short JWT_SECRET', () => {
+    expect(() =>
+      parseEnv({
+        DATABASE_URL: 'postgresql://user:pass@localhost:5434/db',
+      }),
+    ).toThrow(/JWT_SECRET is required/);
+
+    expect(() =>
+      parseEnv({
+        DATABASE_URL: 'postgresql://user:pass@localhost:5434/db',
+        JWT_SECRET: 'too-short-secret',
+      }),
+    ).toThrow(/at least 32 bytes/);
+  });
+
+  it('rejects placeholder JWT_SECRET values', () => {
+    expect(() =>
+      parseEnv({
+        DATABASE_URL: 'postgresql://user:pass@localhost:5434/db',
+        JWT_SECRET: 'replace_with_at_least_32_bytes_of_random_secret',
+      }),
+    ).toThrow(/placeholder/);
+  });
+
+  it('rejects out-of-range PORT and invalid NODE_ENV', () => {
     expect(() =>
       parseEnv({
         PORT: '99999',
         DATABASE_URL: 'postgresql://user:pass@localhost:5434/db',
+        JWT_SECRET: VALID_SECRET,
       }),
     ).toThrow(/PORT must be an integer/);
-  });
 
-  it('rejects invalid NODE_ENV', () => {
     expect(() =>
       parseEnv({
         NODE_ENV: 'staging',
         DATABASE_URL: 'postgresql://user:pass@localhost:5434/db',
+        JWT_SECRET: VALID_SECRET,
       }),
     ).toThrow(/NODE_ENV must be one of/);
+  });
+
+  it('enforces safe BCRYPT_ROUNDS bounds in production and globally', () => {
+    expect(() =>
+      parseEnv({
+        NODE_ENV: 'production',
+        BCRYPT_ROUNDS: '4',
+        DATABASE_URL: 'postgresql://user:pass@localhost:5434/db',
+        JWT_SECRET: VALID_SECRET,
+      }),
+    ).toThrow(/BCRYPT_ROUNDS must be an integer between 10 and 15/);
+
+    expect(() =>
+      parseEnv({
+        NODE_ENV: 'development',
+        BCRYPT_ROUNDS: '20',
+        DATABASE_URL: 'postgresql://user:pass@localhost:5434/db',
+        JWT_SECRET: VALID_SECRET,
+      }),
+    ).toThrow(/BCRYPT_ROUNDS must be an integer between 4 and 15/);
   });
 });

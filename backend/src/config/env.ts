@@ -4,6 +4,16 @@ export interface AppEnv {
   nodeEnv: NodeEnv;
   port: number;
   databaseUrl: string;
+  jwtSecret: string;
+  jwtExpiresIn: string;
+  jwtIssuer: string;
+  jwtAudience: string;
+  bcryptRounds: number;
+  trustProxy: boolean | number;
+  authRateLimitWindowMs: number;
+  authRateLimitMaxIp: number;
+  authRateLimitMaxLoginAccount: number;
+  authMaxConcurrentBcrypt: number;
 }
 
 const VALID_NODE_ENVS: ReadonlySet<string> = new Set([
@@ -11,6 +21,35 @@ const VALID_NODE_ENVS: ReadonlySet<string> = new Set([
   'test',
   'production',
 ]);
+
+const MIN_JWT_SECRET_BYTES = 32;
+const INSECURE_PLACEHOLDER_SUBSTRINGS = ['change_me', 'replace_with', 'your_secret'];
+
+function parsePositiveInt(
+  raw: string | undefined,
+  fallback: number,
+  name: string,
+  min: number,
+  max: number,
+  errors: string[],
+): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < min || value > max) {
+    errors.push(`${name} must be an integer between ${min} and ${max} (received "${raw}")`);
+    return fallback;
+  }
+  return value;
+}
+
+function parseTrustProxy(raw: string | undefined, errors: string[]): boolean | number {
+  if (raw === undefined || raw.trim() === '' || raw === 'false') return false;
+  if (raw === 'true') return true;
+  const hops = Number(raw);
+  if (Number.isInteger(hops) && hops >= 0 && hops <= 10) return hops;
+  errors.push(`TRUST_PROXY must be false, true, or an integer hop count (0-10)`);
+  return false;
+}
 
 /**
  * Validates required backend environment variables at runtime.
@@ -26,11 +65,7 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     );
   }
 
-  const rawPort = raw.PORT ?? '4000';
-  const port = Number(rawPort);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    errors.push(`PORT must be an integer between 1 and 65535 (received "${rawPort}")`);
-  }
+  const port = parsePositiveInt(raw.PORT, 4000, 'PORT', 1, 65535, errors);
 
   const databaseUrl = (raw.DATABASE_URL ?? '').trim();
   if (!databaseUrl) {
@@ -46,6 +81,69 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     }
   }
 
+  const jwtSecret = raw.JWT_SECRET ?? '';
+  const trimmedSecret = jwtSecret.trim();
+  if (!trimmedSecret) {
+    errors.push('JWT_SECRET is required and cannot be empty');
+  } else if (Buffer.byteLength(trimmedSecret, 'utf8') < MIN_JWT_SECRET_BYTES) {
+    errors.push(`JWT_SECRET must be at least ${MIN_JWT_SECRET_BYTES} bytes long`);
+  } else if (
+    INSECURE_PLACEHOLDER_SUBSTRINGS.some((s) => trimmedSecret.toLowerCase().includes(s))
+  ) {
+    errors.push('JWT_SECRET must not use an example placeholder value');
+  }
+
+  const jwtExpiresIn = (raw.JWT_EXPIRES_IN ?? '24h').trim() || '24h';
+  const jwtIssuer = (raw.JWT_ISSUER ?? 'krikbuzz-live').trim() || 'krikbuzz-live';
+  const jwtAudience = (raw.JWT_AUDIENCE ?? 'krikbuzz-live-api').trim() || 'krikbuzz-live-api';
+
+  // Cost 12 offers strong offline brute-force resistance while staying practical on modern CPUs.
+  // Enforce >=10 in production (cost 4-9 allowed only for fast local/test execution) and <=15 everywhere.
+  const minBcryptRounds = rawNodeEnv === 'production' ? 10 : 4;
+  const bcryptRounds = parsePositiveInt(
+    raw.BCRYPT_ROUNDS,
+    12,
+    'BCRYPT_ROUNDS',
+    minBcryptRounds,
+    15,
+    errors,
+  );
+  // Default false prevents trusting arbitrary client-spoofed X-Forwarded-For headers.
+  const trustProxy = parseTrustProxy(raw.TRUST_PROXY, errors);
+
+  const authRateLimitWindowMs = parsePositiveInt(
+    raw.AUTH_RATE_LIMIT_WINDOW_MS,
+    60_000,
+    'AUTH_RATE_LIMIT_WINDOW_MS',
+    1_000,
+    3_600_000,
+    errors,
+  );
+  const authRateLimitMaxIp = parsePositiveInt(
+    raw.AUTH_RATE_LIMIT_MAX_IP,
+    20,
+    'AUTH_RATE_LIMIT_MAX_IP',
+    1,
+    1_000,
+    errors,
+  );
+  const authRateLimitMaxLoginAccount = parsePositiveInt(
+    raw.AUTH_RATE_LIMIT_MAX_LOGIN_ACCOUNT,
+    10,
+    'AUTH_RATE_LIMIT_MAX_LOGIN_ACCOUNT',
+    1,
+    1_000,
+    errors,
+  );
+  const authMaxConcurrentBcrypt = parsePositiveInt(
+    raw.AUTH_MAX_CONCURRENT_BCRYPT,
+    8,
+    'AUTH_MAX_CONCURRENT_BCRYPT',
+    1,
+    100,
+    errors,
+  );
+
   if (errors.length > 0) {
     throw new Error(`Invalid environment configuration:\n- ${errors.join('\n- ')}`);
   }
@@ -54,5 +152,15 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     nodeEnv: rawNodeEnv as NodeEnv,
     port,
     databaseUrl,
+    jwtSecret: trimmedSecret,
+    jwtExpiresIn,
+    jwtIssuer,
+    jwtAudience,
+    bcryptRounds,
+    trustProxy,
+    authRateLimitWindowMs,
+    authRateLimitMaxIp,
+    authRateLimitMaxLoginAccount,
+    authMaxConcurrentBcrypt,
   };
 }
