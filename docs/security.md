@@ -1,0 +1,81 @@
+# Krikbuzz Live — Security & Reliability Guide
+
+> Covers Milestone 0.13. Security controls are enforced on the server — frontend role checks and input hints are UX conveniences only.
+
+---
+
+## 1. Authentication & Authorization (M1)
+
+- **Password hashing:** `bcrypt` with cost factor **`10`** (tuned for ~60–100 ms hashing latency — strong against brute force without starving the event loop on EC2 t3/t4g). Passwords are never logged or returned in responses.
+- **JWT signing & validation:**
+  - Signed with `HS256` using a high-entropy secret (`JWT_SECRET`, ≥32 bytes, validated on startup — server refuses to boot if missing or weak).
+  - Payload carries minimal claims: `{ sub: userId, role: "FAN" | "ADMIN", iat, exp }`.
+  - Default expiration: `24h` (`JWT_EXPIRES_IN=24h`).
+  - Explicitly pass `algorithms: ['HS256']` during verification to prevent `alg: none` / algorithm-confusion attacks.
+- **Role enforcement:**
+  - `POST /api/auth/signup` ignores any client-supplied `role` field and hardcodes `role: 'FAN'`.
+  - Admin middleware (`requireRole('ADMIN')`) verifies JWT **and** checks the user's current role (either from DB lookup for sensitive admin actions like `POST /api/matches/:id/simulate`, ensuring revoked admins lose access immediately).
+  - **Admin account creation:** created solely via explicit idempotent CLI seed (`prisma/seed.ts` reading `ADMIN_EMAIL` / `ADMIN_PASSWORD` from `.env` — never hardcoded credentials in source).
+- **Frontend token storage trade-off:**
+  - Evaluator API contract expects `Authorization: Bearer <token>` returned in JSON (`{"token":"...","user":{...}}`), so frontend stores the JWT in `localStorage` via `AuthContext` to survive reloads while keeping strict XSS controls. *(Alternative: `HttpOnly` cookie would prevent JS token theft but conflicts with simple Bearer-only evaluators unless dual-mode is maintained; documented in [`decisions.md`](./decisions.md).)*
+
+---
+
+## 2. Input Validation & Injection Protection
+
+- **Strict runtime validation:** every REST endpoint and WS query param uses reusable **zero-dependency runtime TypeScript validators** (`backend/src/utils/validators.ts`; no Zod initially). TypeScript types alone are never trusted at runtime. Unknown extra fields are stripped/ignored (prevents mass-assignment attacks like injecting `role` or `pointsAwarded`).
+- **SQL injection:** 100% Prisma query builder or parameterized `$queryRaw` tagged templates (`Prisma.sql`). Zero string concatenation.
+- **LLM / Prompt injection:** OpenRouter never receives DB credentials and never emits SQL. Ask the Match uses allowlisted intent enums + parameterized queries + post-generation numeric fact verification (see [`ai-design.md`](./ai-design.md)).
+- **XSS prevention:**
+  - All user-generated text (`user.name`, chat `text`, Ask the Match `question`/`answer`, AI commentary) is rendered via React JSX escaping.
+  - **Forbidden:** `dangerouslySetInnerHTML`, `innerHTML`, or unsanitized HTML rendering.
+  - Nginx sets hardened security headers: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, and a minimal `Content-Security-Policy` restricting script/connect origins to `'self'` (plus `wss:` for same origin).
+
+---
+
+## 3. Transport, CORS & WebSocket Origin Controls
+
+- **CORS:** explicit allowlist via `CORS_ORIGINS` (e.g., `https://your-domain.example` in prod, `http://localhost:5173` in dev). Never use `origin: '*'` with credentials.
+- **WebSocket origin check:** during `server.on('upgrade')`, validate the `Origin` header when present against `ALLOWED_WS_ORIGINS` (note: allow missing `Origin` header for non-browser CLI/evaluator WS clients while rejecting mismatched browser origins to prevent Cross-Site WebSocket Hijacking!).
+- **Payload size caps:**
+  - Express JSON body limit: `64kb`.
+  - WebSocket `maxPayload`: `16kb` (clients don't send large frames).
+- **HTTPS / WSS:** terminated by Nginx with Let's Encrypt TLS certificates in production.
+
+---
+
+## 4. Rate Limiting & Abuse Protection
+
+| Surface | Limit | Mechanism | Response |
+|---|---|---|---|
+| `POST /api/matches/:id/chat` | **5 msgs / 10s per `userId`** | In-memory rolling timestamp window | `429 Too Many Requests` |
+| `POST /api/auth/login` & `signup` | 15 req / 60s per IP | In-memory rolling window | `429` |
+| `POST /api/matches/:id/ask` | 10 req / 60s per IP **+ concurrent cap** (max 2 in-flight/IP, max 10 global) | In-memory rolling window + active counter | `429` |
+| Global API fallback | 120 req / 60s per IP (excluding WS/health) | Lightweight middleware | `429` |
+
+*Use `app.set('trust proxy', 1)` behind Nginx so `req.ip` reflects the real client IP from `X-Forwarded-For` rather than `127.0.0.1`.*
+
+---
+
+## 5. Secrets Management & Safe Error Handling
+
+- **Zero hardcoded secrets:** all credentials (`DATABASE_URL`, `JWT_SECRET`, `OPENROUTER_API_KEY`, `ADMIN_PASSWORD`) live exclusively in environment variables.
+- **`.gitignore`:** excludes `.env`, `.env.local`, `.env.production` while committing `.env.example` templates with placeholder values only.
+- **Error handler (`middleware/errorHandler.ts`):**
+  - Maps Prisma unique violations (`P2002`) → `409 Conflict` with clean message.
+  - Maps malformed JSON syntax errors → `400 Bad Request`.
+  - Never returns stack traces, SQL queries, env vars, or upstream OpenRouter API keys to clients in production.
+  - Logs structured errors server-side (redacting `authorization`, `password`, and API key headers).
+
+---
+
+## 6. Reliability, Concurrency & Lifecycle Safety
+
+- **Database integrity:** foreign keys, `CHECK` constraints (where beneficial), and `UNIQUE` constraints act as the final defense against race conditions (`seq`, one prediction per over, one commentary per ball, one `over_result` per over).
+- **Transaction safety:** consistent lock ordering (`matches` → `innings`) prevents deadlocks. Short transactions (never hold a DB transaction open across an OpenRouter HTTP call!).
+- **Graceful shutdown (`SIGTERM` / `SIGINT`):**
+  1. Stop accepting new HTTP connections and stop simulator timer loop (wait for any in-flight delivery tx to commit cleanly).
+  2. Stop AI worker claiming new jobs.
+  3. Close active WS connections cleanly (`code 1001 Going Away`).
+  4. Disconnect Prisma pool and exit `0` within 10s timeout.
+- **Restart recovery:** simulator rebuilds match state from PostgreSQL; AI worker reclaims any `PROCESSING` job with `lease_until < NOW()`; clients reconnect with `since=<lastSeq>` and lose zero balls.
