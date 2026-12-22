@@ -1,0 +1,270 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  fetchMyPredictionsRequest,
+  formatPointsLabel,
+  PREDICTION_BUCKETS,
+  PredictionApiError,
+  shouldAcceptRequest,
+  submitPredictionRequest,
+  type MyPredictionsResponse,
+  type PredictionBucket,
+} from '../api/predictions';
+import { useAuth } from '../context/AuthContext';
+
+export interface PredictionPanelProps {
+  matchId: string;
+  cycleNumber: number;
+  refreshTrigger: number;
+}
+
+/**
+ * Authenticated fan prediction panel:
+ * - Reads authoritative eligibility & existing prediction from GET /api/matches/:id/predictions/me.
+ * - Submits optional `expectedCycleNumber` so stale tabs cannot predict into a newer cycle.
+ * - Uses request generation guards to discard stale responses after cycle changes or unmount.
+ */
+export function PredictionPanel({ matchId, cycleNumber, refreshTrigger }: PredictionPanelProps) {
+  const { token, isAuthenticated } = useAuth();
+  const [data, setData] = useState<MyPredictionsResponse | null>(null);
+  const [selectedBucket, setSelectedBucket] = useState<PredictionBucket>('6-10');
+  const [loading, setLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [message, setMessage] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+
+  const reqIdRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const submitGenRef = useRef(0);
+  const activeAuthRef = useRef<string | null>(token);
+  const activeCycleRef = useRef<number>(cycleNumber);
+  activeAuthRef.current = isAuthenticated ? token : null;
+  activeCycleRef.current = cycleNumber;
+
+  const loadState = useCallback(async () => {
+    if (!token) return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = reqIdRef.current + 1;
+    reqIdRef.current = reqId;
+    setLoading(true);
+    try {
+      const result = await fetchMyPredictionsRequest(matchId, token, fetch, controller.signal);
+      if (shouldAcceptRequest(reqId, reqIdRef.current)) {
+        setData(result);
+      }
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      if (shouldAcceptRequest(reqId, reqIdRef.current)) {
+        setMessage({
+          kind: 'error',
+          text: err instanceof Error ? err.message : 'Unable to load predictions',
+        });
+      }
+    } finally {
+      if (shouldAcceptRequest(reqId, reqIdRef.current)) {
+        setLoading(false);
+      }
+    }
+  }, [matchId, token]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !token) {
+      // Logout / auth change immediately invalidates any in-flight private requests & state.
+      reqIdRef.current += 1;
+      submitGenRef.current += 1;
+      abortRef.current?.abort();
+      setData(null);
+      setMessage(null);
+      setSubmitting(false);
+      return;
+    }
+    void loadState();
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [isAuthenticated, token, cycleNumber, refreshTrigger, loadState]);
+
+  const handleSubmit = async () => {
+    if (!token || !data?.eligible || submitting) return;
+    setSubmitting(true);
+    setMessage(null);
+    const target = data.eligible;
+    const myGen = submitGenRef.current + 1;
+    submitGenRef.current = myGen;
+    const myToken = token;
+    try {
+      await submitPredictionRequest(matchId, token, {
+        innings: target.innings,
+        over: target.over,
+        bucket: selectedBucket,
+        expectedCycleNumber: target.cycleNumber,
+      });
+      if (
+        submitGenRef.current !== myGen ||
+        activeAuthRef.current !== myToken ||
+        activeCycleRef.current !== target.cycleNumber
+      ) {
+        return;
+      }
+      setMessage({
+        kind: 'ok',
+        text: `Locked in "${selectedBucket}" for Cycle #${target.cycleNumber}, Inn ${target.innings}, Over ${target.over}.`,
+      });
+      await loadState();
+    } catch (err) {
+      if (submitGenRef.current !== myGen || activeAuthRef.current !== myToken) {
+        return;
+      }
+      const text =
+        err instanceof PredictionApiError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : 'Prediction failed';
+      setMessage({ kind: 'error', text });
+      // Always refresh authoritative eligibility after duplicate/locked/stale conflicts.
+      await loadState();
+    } finally {
+      if (submitGenRef.current === myGen) {
+        setSubmitting(false);
+      }
+    }
+  };
+
+  return (
+    <section
+      aria-labelledby="prediction-heading"
+      className="rounded-xl border border-slate-800 bg-slate-900/80 p-5 sm:p-6"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 id="prediction-heading" className="text-sm font-semibold text-slate-200">
+          Predict Upcoming Over
+        </h2>
+        <span className="text-xs text-slate-400">
+          Exact: 10 pts · Adjacent: 3 pts · Else: 0 pts
+        </span>
+      </div>
+
+      {!isAuthenticated ? (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/60 p-4">
+          <p className="text-sm text-slate-300">
+            Sign in to predict total runs in the upcoming over and climb the leaderboard.
+          </p>
+          <Link
+            to="/login"
+            className="rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-emerald-400"
+          >
+            Sign in
+          </Link>
+        </div>
+      ) : loading && !data ? (
+        <p className="mt-4 text-sm text-slate-400">Loading prediction eligibility…</p>
+      ) : (
+        <div className="mt-4 space-y-4">
+          {data?.eligible ? (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
+                <span>
+                  Target:{' '}
+                  <strong className="text-white">
+                    Cycle #{data.eligible.cycleNumber} · Innings {data.eligible.innings} · Over{' '}
+                    {data.eligible.over}
+                  </strong>
+                </span>
+                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-medium text-emerald-300">
+                  {data.existingForEligible ? 'Submitted' : 'Open'}
+                </span>
+              </div>
+
+              {data.existingForEligible ? (
+                <p className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-200">
+                  Your pick for Over {data.eligible.over}:{' '}
+                  <strong>{data.existingForEligible.bucket}</strong> runs (
+                  {formatPointsLabel(
+                    data.existingForEligible.status,
+                    data.existingForEligible.pointsAwarded,
+                  )}
+                  )
+                </p>
+              ) : (
+                <div className="flex flex-wrap items-center gap-2">
+                  {PREDICTION_BUCKETS.map((bucket) => {
+                    const active = selectedBucket === bucket;
+                    return (
+                      <button
+                        key={bucket}
+                        type="button"
+                        onClick={() => setSelectedBucket(bucket)}
+                        aria-pressed={active}
+                        className={
+                          active
+                            ? 'rounded-lg border border-emerald-400 bg-emerald-500/20 px-4 py-2 text-sm font-semibold text-emerald-200 focus-visible:outline-2 focus-visible:outline-emerald-400'
+                            : 'rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-sm font-medium text-slate-200 hover:bg-slate-700 focus-visible:outline-2 focus-visible:outline-emerald-400'
+                        }
+                      >
+                        {bucket} runs
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => void handleSubmit()}
+                    disabled={submitting}
+                    className="ml-auto rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {submitting ? 'Submitting…' : 'Submit Prediction'}
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <p className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-sm text-slate-400">
+              No upcoming over is currently open in this cycle. Next cycle opens automatically.
+            </p>
+          )}
+
+          {message && (
+            <p
+              role="status"
+              aria-live="polite"
+              className={
+                message.kind === 'ok' ? 'text-xs text-emerald-300' : 'text-xs text-rose-300'
+              }
+            >
+              {message.text}
+            </p>
+          )}
+
+          {data && data.predictions.length > 0 && (
+            <div>
+              <h3 className="text-xs font-medium uppercase tracking-wide text-slate-400">
+                Your Recent Predictions
+              </h3>
+              <ul className="mt-2 divide-y divide-slate-800 text-xs">
+                {data.predictions.slice(0, 5).map((p) => (
+                  <li key={p.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                    <span className="text-slate-300">
+                      C#{p.cycleNumber} · Inn {p.innings} · Over {p.over} — picked{' '}
+                      <strong className="text-white">{p.bucket}</strong>
+                      {p.actualBucket ? ` (actual ${p.actualBucket}, ${p.actualRuns ?? 0}r)` : ''}
+                    </span>
+                    <span
+                      className={
+                        p.status === 'SETTLED' && (p.pointsAwarded ?? 0) > 0
+                          ? 'font-semibold text-emerald-300'
+                          : 'text-slate-400'
+                      }
+                    >
+                      {formatPointsLabel(p.status, p.pointsAwarded)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

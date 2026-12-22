@@ -77,4 +77,18 @@ export interface WsErrorEvent {
   message: string;
 }
 
-export type ServerStreamEvent = BallEvent | ConnectedEvent | WsErrorEvent;
+export interface LeaderboardUpdatedEvent {
+  type: 'leaderboard.updated';
+  matchId: string;
+  cycleNumber: number;
+  innings: number;
+  over: number;
+  status: 'COMPLETED' | 'VOIDED';
+  settledThroughSeq: number;
+}
+
+export type ServerStreamEvent =
+  | BallEvent
+  | ConnectedEvent
+  | WsErrorEvent
+  | LeaderboardUpdatedEvent;

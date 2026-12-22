@@ -1,4 +1,6 @@
 import { Link, useParams } from 'react-router-dom';
+import { LeaderboardPanel } from '../components/LeaderboardPanel';
+import { PredictionPanel } from '../components/PredictionPanel';
 import { useMatchStream } from '../hooks/useMatchStream';
 import type { ConnectionStatus } from '../types/realtime';
 
@@ -43,9 +45,15 @@ function badgeClass(eventCode: string, isWicket: boolean): string {
 export function LiveMatchPage() {
   const { id } = useParams<{ id: string }>();
   const matchId = id?.trim() || 'demo';
-  const { status, match, recentBalls, lastAppliedSeq, errorMessage, retry } = useMatchStream({
-    matchId,
-  });
+  const {
+    status,
+    match,
+    recentBalls,
+    lastAppliedSeq,
+    leaderboardVersion,
+    errorMessage,
+    retry,
+  } = useMatchStream({ matchId });
   const statusInfo = STATUS_META[status];
   const innings = match?.currentInnings ?? null;
 
@@ -159,6 +167,22 @@ export function LiveMatchPage() {
                 </p>
               )}
             </section>
+
+            <PredictionPanel
+              matchId={match.id}
+              cycleNumber={match.cycleNumber}
+              refreshTrigger={
+                leaderboardVersion * 1000 +
+                (recentBalls[0]?.innings ?? 0) * 100 +
+                (recentBalls[0]?.over ?? 0) * 2 +
+                ((recentBalls[0]?.deliveryIndexInOver ?? 0) >= 1 ? 1 : 0)
+              }
+            />
+
+            <LeaderboardPanel
+              matchId={match.id}
+              refreshVersion={leaderboardVersion}
+            />
 
             <section
               aria-labelledby="feed-heading"

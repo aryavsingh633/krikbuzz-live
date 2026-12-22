@@ -11,6 +11,8 @@ import { createAuthRouter } from './modules/auth/auth.routes.js';
 import { createAuthService } from './modules/auth/auth.service.js';
 import { createMatchesRouter } from './modules/matches/matches.routes.js';
 import { createMatchesService } from './modules/matches/matches.service.js';
+import { createLeaderboardRouter, createLeaderboardService } from './modules/leaderboard/index.js';
+import { createPredictionsRouter, createPredictionsService } from './modules/predictions/index.js';
 import { DEMO_MATCH_ID, SimulatorService } from './modules/simulator/index.js';
 import { AppError } from './utils/errors.js';
 
@@ -98,6 +100,8 @@ export function createApp(options: CreateAppOptions = {}) {
     };
 
     const matchesService = createMatchesService(prisma, getSimulatorService);
+    const predictionsService = createPredictionsService(prisma);
+    const leaderboardService = createLeaderboardService(prisma);
     app.use(
       '/api/matches',
       createMatchesRouter({
@@ -106,6 +110,15 @@ export function createApp(options: CreateAppOptions = {}) {
         authorizeAdmin: authorize('ADMIN'),
       }),
     );
+    app.use(
+      '/api/matches',
+      createPredictionsRouter({
+        predictionsService,
+        authenticate,
+        authorizeParticipant: authorize('FAN', 'ADMIN'),
+      }),
+    );
+    app.use('/api/matches', createLeaderboardRouter(leaderboardService));
   }
 
   // Explicit 404 for unknown routes.

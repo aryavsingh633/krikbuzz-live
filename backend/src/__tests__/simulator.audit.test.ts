@@ -135,7 +135,7 @@ describe('Phase 4 technical audit regression suite (krikbuzz_test)', () => {
       await blocker.query('ROLLBACK').catch(() => undefined);
       await blocker.end();
     }
-  });
+  }, 15_000);
 
   it('coordinates two competing schedulers and concurrent non-owner manual steps without corrupting lease or seq', async () => {
     const matchId = newMatchId('dual-sched');

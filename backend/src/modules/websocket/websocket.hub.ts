@@ -124,9 +124,50 @@ export class WebSocketHub {
     this.attachedSimulatorMatches.add(matchId);
     await this.ensureCoordinator(matchId);
     const unsub = simulatorService.onDeliveryCommitted((event) => {
-      void this.notifyCommittedDelivery(matchId, BigInt(event.seq));
+      void this.notifyCommittedDelivery(matchId, BigInt(event.seq)).then(() => {
+        // Post-commit invalidation for VOIDED/terminal overs (completed 6th-ball overs are
+        // already emitted by onBroadcast so both immediate and reconciled paths stay in sync).
+        if (event.settledOver && event.settledOver.status === 'VOIDED') {
+          this.broadcastNonBallEvent(matchId, {
+            type: 'leaderboard.updated',
+            matchId,
+            cycleNumber: event.cycleNumber,
+            innings: event.settledOver.inningsNumber,
+            over: event.settledOver.overNumber,
+            status: event.settledOver.status,
+            settledThroughSeq: event.seq,
+          });
+        }
+      });
     });
     this.simulatorUnsubs.push(unsub);
+  }
+
+  /**
+   * Broadcasts a non-ball JSON invalidation event (e.g. `leaderboard.updated`) to LIVE
+   * subscribers without allocating or modifying any delivery sequence cursor.
+   */
+  broadcastNonBallEvent(matchId: string, event: Record<string, unknown>): void {
+    if (this.closing) return;
+    const room = this.rooms.get(matchId);
+    if (!room || room.size === 0) return;
+
+    const payload = JSON.stringify(event);
+    for (const client of [...room]) {
+      if (client.cancelled || client.state !== 'LIVE' || client.ws.readyState !== 1) {
+        continue;
+      }
+      if (client.ws.bufferedAmount > this.config.maxBufferedBytes) {
+        continue;
+      }
+      try {
+        client.ws.send(payload, (err) => {
+          if (err) this.cleanupClient(client);
+        });
+      } catch {
+        this.cleanupClient(client);
+      }
+    }
   }
 
   /**
@@ -154,6 +195,20 @@ export class WebSocketHub {
           this.liveDeliveriesPublished += 1;
           this.lastBroadcastDurationMs = Number(durationMs.toFixed(2));
           this.broadcastEnvelope(id, envelope);
+          // Reliable recovery path: also emit lightweight leaderboard invalidation when a
+          // completed over's 6th legal ball is broadcast via EITHER immediate publication
+          // OR reconciliation recovery (never allocates a ball seq or touches lastBroadcastSeq).
+          if (envelope.ball.isLegal && envelope.ball.ballInOver === 6) {
+            this.broadcastNonBallEvent(id, {
+              type: 'leaderboard.updated',
+              matchId: id,
+              cycleNumber: envelope.ball.cycleNumber,
+              innings: envelope.ball.innings,
+              over: envelope.ball.over,
+              status: 'COMPLETED',
+              settledThroughSeq: envelope.seq,
+            });
+          }
         },
         onDuplicateIgnored: () => {
           this.duplicatesIgnored += 1;

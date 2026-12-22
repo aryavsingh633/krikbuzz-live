@@ -2,8 +2,8 @@
 
 A mobile-first, real-time cricket match centre with live ball-by-ball updates, fan predictions, moderation-backed chat, and grounded AI commentary (India AI Open Round 2 — Full Stack Developer: Build).
 
-> **Current Status:** Phase 5 complete (native `ws` WebSocket hub on `/ws?matchId=<id>&since=<seq>`, ordered publication coordinator, 1s PostgreSQL reconciliation, race-free `REPLAYING → LIVE` handoff, ping/pong heartbeats, slow-client isolation, and minimal live scoreboard at `/matches/demo`).
-> Predictions & leaderboard, fan chat moderation, AI commentary / Ask the Match, and full frontend redesign are planned for Phases 6–9.
+> **Current Status:** Phase 6 complete (authenticated over-bucket predictions, immediate locking on legal/wide/no-ball start, set-based transactional settlement with 10/3/0 scoring & incomplete-over voiding, live PostgreSQL-aggregated leaderboard with competition ranking, post-commit WS `leaderboard.updated` invalidation, and functional prediction & leaderboard panels on `/matches/demo`).
+> Fan chat & AI moderation, async AI commentary / Ask the Match, and full visual redesign are planned for Phases 7–9.
 > The permanent `demo` match (T20, India vs Australia) is explicitly marked `isSimulated: true` and uses fictional/simulated data, not real international cricket scores.
 
 ---
@@ -122,6 +122,9 @@ The frontend calls relative `/api/health`; Vite proxies `/api` requests to `http
 | `GET /api/matches/:id/balls?since=<seq>` | Returns every delivery with `seq > since` in ascending order (`RepeatableRead` snapshot) |
 | `POST /api/matches/:id/simulate` | Admin-only (`401` missing auth, `403` `FAN`, `200` `ADMIN`) manual delivery step |
 | `WS /ws?matchId=demo&since=<seq>` | Native WebSocket stream (live-only when `since` omitted; ordered replay when supplied) |
+| `POST /api/matches/:id/predictions` | Auth-protected prediction submit (`201`, `409` duplicate/locked/stale cycle, optional `expectedCycleNumber`) |
+| `GET /api/matches/:id/predictions/me` | Auth-protected eligible window + caller's personal recent prediction history |
+| `GET /api/matches/:id/leaderboard?scope=all\|cycle` | Public PostgreSQL-aggregated standings (competition ranking `1, 1, 3`, no emails exposed) |
 | `npx tsx backend/scripts/ws-load-test.ts` | Official 50-client native `ws` load test (measures actual client receipt latency) |
 | `npm run test` | Runs all backend (unit + `krikbuzz_test` integration) & frontend Vitest tests |
 | `npm run build` | Compiles backend (`backend/dist/`) and bundles frontend (`frontend/dist/`) |

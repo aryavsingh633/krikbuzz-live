@@ -1,4 +1,10 @@
-import type { BallEvent, ConnectedEvent, ServerStreamEvent, WsErrorEvent } from '../types/realtime';
+import type {
+  BallEvent,
+  ConnectedEvent,
+  LeaderboardUpdatedEvent,
+  ServerStreamEvent,
+  WsErrorEvent,
+} from '../types/realtime';
 
 export const DEFAULT_BACKOFF_BASE_MS = 500;
 export const DEFAULT_BACKOFF_MAX_MS = 10_000;
@@ -73,6 +79,21 @@ export function parseServerStreamEvent(raw: string): ServerStreamEvent | null {
       return null;
     }
     return parsed as unknown as WsErrorEvent;
+  }
+
+  if (parsed.type === 'leaderboard.updated') {
+    if (
+      typeof parsed.matchId !== 'string' ||
+      typeof parsed.cycleNumber !== 'number' ||
+      !Number.isSafeInteger(parsed.cycleNumber) ||
+      typeof parsed.innings !== 'number' ||
+      typeof parsed.over !== 'number' ||
+      typeof parsed.settledThroughSeq !== 'number' ||
+      !Number.isSafeInteger(parsed.settledThroughSeq)
+    ) {
+      return null;
+    }
+    return parsed as unknown as LeaderboardUpdatedEvent;
   }
 
   if (parsed.type === 'ball') {

@@ -33,6 +33,14 @@ export interface CommittedDeliveryEvent {
   createdAt: string;
   /** Optional Phase 5/8 attachment (null until AI commentary worker runs). */
   commentary: string | null;
+  /** Non-null when an over COMPLETED or VOIDED and predictions settled in the same tx. */
+  settledOver?: {
+    inningsNumber: number;
+    overNumber: number;
+    status: 'COMPLETED' | 'VOIDED';
+    settledCount: number;
+    voidedCount: number;
+  } | null;
 }
 
 /**

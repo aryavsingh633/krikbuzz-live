@@ -21,7 +21,7 @@
 | `ball` | `{ type: "ball", seq, matchId, cycleNumber, innings, over, ballInOver, isLegal, battingRuns, extraType, extraRuns, totalRuns, isWicket, wicketType, batter, nonStriker, bowler, eventCode, description, score, matchStatus?, resultSummary?, createdAt }` | **Required contract:** `type === "ball"` + strictly increasing integer `seq` |
 | `commentary` | `{ type: "commentary", matchId, seq, text, model, createdAt }` | Sent asynchronously when AI job finishes |
 | `chat` | `{ type: "chat", matchId, id, user: { id, name }, text, createdAt }` | Sent only after moderation approval + DB commit |
-| `leaderboard` | `{ type: "leaderboard", matchId, scope: "all", cycleNumber, over, entries: [...] }` | Broadcast right after over settlement commits |
+| `leaderboard.updated` | `{ type: "leaderboard.updated", matchId, cycleNumber, innings, over, status: "COMPLETED", settledThroughSeq }` | Phase 6 non-ball invalidation pushed post-commit; never allocates ball `seq` or touches `lastAppliedSeq` |
 | `prediction_state` | `{ type: "prediction_state", matchId, cycleNumber, innings, over, status: "locked"\|"settled"\|"voided", actualRuns?, actualBucket? }` | Broadcast when over's first ball locks predictions or over settles |
 | `error` | `{ type: "error", code, message }` | Sent before closing invalid connection |
 

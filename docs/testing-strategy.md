@@ -67,6 +67,7 @@
 - **Parallel race test:** `Promise.all` with 5 identical `POST /predictions` requests from the same user → **exactly 1 returns `201`**, remaining 4 return `409`.
 - **Locking race test:** run `submitPrediction()` concurrently with `stepDelivery()` for the first ball of that over → either prediction lands before ball commits (valid) OR returns `409` (locked); never both violated!
 - Exact scoring (`10`), adjacent (`3`), opposite (`0`), and voided incomplete over (`0`).
+- **Phase 6 verified 50-client WS + active predictions & settlement (`krikbuzz_test`, 60 deliveries at 2s interval):** `3,000 / 3,000` messages delivered, `0` missing, `0` dupes, `0` out-of-order. Commit-to-receipt latency: `min=14ms`, `mean=30.27ms`, `p50=22ms`, `p95=90ms`, `p99=151ms`, **`max=183ms`**, `0` over `1,000ms`. Cadence: `min=1930ms`, `avg=1999.8ms`, `max=2064ms`, `0` over `3,000ms`. Predictions E2E: `30` created (`201`), `10` duplicates rejected (`409`), `10` locked overs rejected (`409`), `9` `leaderboard.updated` events received, restart `leaderboardExactMatch=true`. Isolated 100-prediction settlement tx: **`34ms`**; leaderboard HTTP query: **`14ms`**.
 - **Duplicate settlement test:** invoke settlement helper twice for the same over → second call is a no-op; points remain exact.
 - Leaderboard sums correctly across two looping match cycles (default `scope=all`) and filters cleanly with `?scope=cycle`.
 

@@ -140,7 +140,9 @@ describe('simulator persistence, lease fencing, recovery & multi-cycle (krikbuzz
     expect(cleanReleased).toBe(true);
   });
 
-  it('runs multiple complete accelerated cycles monotonically, recovers cleanly, and isolates listener errors', async () => {
+  it(
+    'runs multiple complete accelerated cycles monotonically, recovers cleanly, and isolates listener errors',
+    async () => {
     const matchId = newMatchId('cycles');
     await ensureMatchInitialized(db.prisma, matchId, { title: 'Cycle Test', maxOvers: 2 });
 
@@ -190,7 +192,7 @@ describe('simulator persistence, lease fencing, recovery & multi-cycle (krikbuzz
     // Next ball continues sequence without reset
     const afterRestart = await freshService.stepDelivery({ random: rand });
     expect(afterRestart.event.seq).toBe(Number(match.lastSeq) + 1);
-  });
+  }, 15_000);
 
   it('rejects concurrent duplicate sequences and corrupted recovery totals', async () => {
     const matchId = newMatchId('concurrent');

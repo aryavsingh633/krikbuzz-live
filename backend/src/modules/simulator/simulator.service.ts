@@ -9,6 +9,10 @@ import {
   verifyInningsInvariants,
   type MatchResultOutcome,
 } from '../scoring/index.js';
+import {
+  settlePredictionsForOver,
+  voidUnplayedPendingPredictions,
+} from '../predictions/predictions.settlement.js';
 import { DEFAULT_TX_MAX_WAIT_MS, DEFAULT_TX_TIMEOUT_MS } from './simulator.config.js';
 import { generateNextDelivery } from './simulator.generator.js';
 import { verifyLeaseInTransaction } from './simulator.lease.js';
@@ -197,6 +201,7 @@ export class SimulatorService {
           // Using ON CONFLICT DO NOTHING + explicit equality check avoids silently ignoring
           // a corrupted or mismatched existing over_results record (unlike blind skipDuplicates).
           const overToSave = outcome.completedOver ?? outcome.voidedOver;
+          let settledOver: CommittedDeliveryEvent['settledOver'] = null;
           if (overToSave) {
             const expectedDbBucket = toDbPredictionBucket(overToSave.actualBucket);
             const inserted = await tx.$queryRaw<Array<{ id: string }>>`
@@ -254,6 +259,47 @@ export class SimulatorService {
                   diffs.join(', '),
                 );
               }
+            }
+
+            // Settle predictions atomically inside the SAME transaction as over_results!
+            const settlement = await settlePredictionsForOver(tx, {
+              matchCycleId: ctx.cycleId,
+              inningsNumber: overToSave.inningsNumber,
+              overNumber: overToSave.overNumber,
+              status: overToSave.status,
+              actualBucket: overToSave.actualBucket,
+              settledAt: now,
+            });
+            settledOver = {
+              inningsNumber: overToSave.inningsNumber,
+              overNumber: overToSave.overNumber,
+              status: overToSave.status,
+              settledCount: settlement.settledCount,
+              voidedCount: settlement.voidedCount,
+            };
+          }
+
+          // 9b. Terminal cleanup for unplayed overs (ADR-20 expanded window): if this innings
+          //     or cycle terminated, void any remaining PENDING predictions for unplayed overs
+          //     WITHOUT fabricating OverResult rows and WITHOUT touching valid Innings 2 picks
+          //     when only Innings 1 ended.
+          if (outcome.inningsCompleted) {
+            const extraVoided = await voidUnplayedPendingPredictions(tx, {
+              matchCycleId: ctx.cycleId,
+              inningsNumber: ctx.inningsNumber,
+              voidEntireCycle: ctx.inningsNumber === 2,
+              settledAt: now,
+            });
+            if (extraVoided > 0) {
+              settledOver = settledOver
+                ? { ...settledOver, voidedCount: settledOver.voidedCount + extraVoided }
+                : {
+                    inningsNumber: ctx.inningsNumber,
+                    overNumber: outcome.delivery.overNumber,
+                    status: 'VOIDED',
+                    settledCount: 0,
+                    voidedCount: extraVoided,
+                  };
             }
           }
 
@@ -421,6 +467,7 @@ export class SimulatorService {
             maxOvers: ctx.maxOvers,
             createdAt: now.toISOString(),
             commentary: null,
+            settledOver,
           };
 
           return { event, nextContext, nextInningsCreated, nextCycleCreated };

@@ -32,6 +32,7 @@ export interface UseMatchStreamResult {
   match: MatchSummary | null;
   recentBalls: BallEvent[];
   lastAppliedSeq: number;
+  leaderboardVersion: number;
   errorMessage: string | null;
   retry: () => void;
 }
@@ -56,6 +57,7 @@ export function useMatchStream({
   const [match, setMatch] = useState<MatchSummary | null>(null);
   const [recentBalls, setRecentBalls] = useState<BallEvent[]>([]);
   const [lastAppliedSeq, setLastAppliedSeq] = useState<number>(0);
+  const [leaderboardVersion, setLeaderboardVersion] = useState<number>(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState<number>(0);
 
@@ -185,6 +187,11 @@ export function useMatchStream({
           setErrorMessage(msg.message);
           return;
         }
+        if (msg.type === 'leaderboard.updated') {
+          // Non-ball invalidation event: never advances lastAppliedSeq or triggers ball gaps.
+          setLeaderboardVersion((v) => v + 1);
+          return;
+        }
         if (msg.type === 'connected') {
           // Future-cursor guard: if our local cursor is ahead of PostgreSQL (e.g. stale
           // client state or server rebuild), do NOT silently drop deliveries <= lastAppliedSeq.
@@ -219,6 +226,8 @@ export function useMatchStream({
 
           setStatus('live');
           setErrorMessage(null);
+          // Refresh authoritative leaderboard whenever connection establishes/reconnects.
+          setLeaderboardVersion((v) => v + 1);
           if (stableTimerRef.current === null) {
             stableTimerRef.current = window.setTimeout(() => {
               stableTimerRef.current = null;
@@ -249,6 +258,12 @@ export function useMatchStream({
         streamStateRef.current = result.state;
         setLastAppliedSeq(result.state.lastAppliedSeq);
         setRecentBalls(result.state.recentBalls);
+        // Defense-in-depth: also refresh leaderboard on canonical over-completion or cycle
+        // transition balls so a missed transient invalidation event never leaves standings stale
+        // (never refreshes on every ordinary mid-over delivery).
+        if ((msg.isLegal && msg.ballInOver === 6) || prevCycle !== msg.cycleNumber) {
+          setLeaderboardVersion((v) => v + 1);
+        }
         setMatch((prev) => {
           if (!prev) return prev;
           const prevInn = prev.currentInnings;
@@ -367,6 +382,7 @@ export function useMatchStream({
     match,
     recentBalls,
     lastAppliedSeq,
+    leaderboardVersion,
     errorMessage,
     retry,
   };

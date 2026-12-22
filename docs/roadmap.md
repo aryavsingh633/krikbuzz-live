@@ -10,7 +10,7 @@
 | **3** | Pure Cricket Scoring Engine (M2) | Mandatory | 1 | Strict TypeScript, Vitest |
 | **4** | Always-Live Ball Simulator (M2) | Mandatory — **Complete** | 2, 3 | Node timer, Prisma tx, DB lease |
 | **5** | Realtime WebSockets & Replay (M3) | Mandatory — **Complete** | 4 | Native `ws`, PostgreSQL replay |
-| **6** | Predictions & Live Leaderboard (M4) | Mandatory | 4, 5 | Prisma tx + constraints, WS events |
+| **6** | Predictions & Live Leaderboard (M4) | Mandatory — **Complete** | 4, 5 | Prisma tx + constraints, WS events |
 | **7** | Fan Chat & AI Moderation (M5) | Mandatory | 2, 5 | In-memory limiter, OpenRouter `fetch`, WS |
 | **8** | Async AI Commentary & Ask the Match (M6) | Mandatory | 4, 5 | `ai_jobs` (`SKIP LOCKED`), OpenRouter `fetch` |
 | **9** | Complete Responsive Frontend & Integration (M7) | Mandatory | 2, 5, 6, 7, 8 | React, Vite, React Router DOM, Tailwind, Context API, native `ws` |

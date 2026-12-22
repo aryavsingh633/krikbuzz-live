@@ -161,10 +161,14 @@
   - `innings`: integer `1` or `2`.
   - `over`: integer `1`..`match.maxOvers` (**1-indexed**).
   - `bucket`: exact enum `"0-5" | "6-10" | "11+"`.
-- **Authorization / Rules:**
-  - Resolved against the **currently active `match_cycle`**.
-  - Rejected with `409` if over has already started (≥1 delivery exists for that `(innings, over)`) or innings already completed.
-  - Rejected with `409` if user already submitted a prediction for that `(cycle, innings, over)`.
+  - `expectedCycleNumber` *(optional, backward-compatible)*: positive integer preventing stale browser tabs from silently submitting into a newly rolled-over cycle (`409 STALE_MATCH_CYCLE`).
+  - Rejects unknown/privileged fields (`userId`, `pointsAwarded`, `status`, `actualBucket`, etc.) with `400`.
+- **Authorization / Rules (Phase 6 implemented):**
+  - Resolved against the **currently active `match_cycle`** under `matches FOR UPDATE`.
+  - Strictly the **next unstarted over** is eligible (current over before its first delivery; immediate next over once current over's first delivery — legal, wide, or no-ball — commits; distant future overs rejected with `409 OVER_NOT_ELIGIBLE`).
+  - Rejected with `409` if over has already started (`OVER_LOCKED`), innings completed (`INNINGS_COMPLETED`), cycle completed (`CYCLE_COMPLETED`), stale cycle (`STALE_MATCH_CYCLE`), or duplicate prediction (`DUPLICATE_PREDICTION`).
+  - Rate-limited separately per user: **`30 req / 60s`** for `POST` submissions and **`120 req / 60s`** for `GET /predictions/me` reads (so UI polling never exhausts submission quota). Both `FAN` and `ADMIN` roles may submit predictions; `POST /simulate` remains strictly `ADMIN`-only.
+  - **Terminal unplayed-over cleanup:** if an innings or cycle ends early, any `PENDING` predictions for unplayed overs in that terminated innings/cycle are atomically marked `VOIDED` (`0` points, excluded from settled counts, no fabricated `over_results` rows). Valid Innings 2 predictions are preserved when only Innings 1 ends.
 - **Response (`201`):**
   ```json
   {
@@ -187,12 +191,15 @@
 ### 1.7 Leaderboard
 - **`GET /api/matches/:id/leaderboard`**
 - **Auth:** Public.
-- **Query Params:** optional `scope=all|cycle` (default `all` so points persist across looping demo cycles).
+- **Query Params:** optional `scope=all|cycle` (default `all` so points persist across looping demo cycles), `limit` (`1..100`, default `50`), `offset` (`0..10000`, default `0`).
+- **Ranking:** standard competition ranking (`RANK() OVER (ORDER BY points DESC)`, e.g. `1, 1, 3`) computed **before** pagination inside a **single atomic CTE snapshot** (preventing torn cross-cycle reads), with deterministic final tie-breaker `exactHits DESC, settledPredictions ASC, name ASC, userId ASC`. Never exposes emails, password hashes, or tokens. Note: live settlement may shift ranks across separate paginated requests.
 - **Response (`200`):**
   ```json
   {
     "matchId": "demo",
     "scope": "all",
+    "cycleNumber": 1,
+    "total": 1,
     "leaderboard": [
       {
         "rank": 1,
