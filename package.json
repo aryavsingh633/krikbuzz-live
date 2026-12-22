@@ -1,0 +1,45 @@
+{
+  "name": "krikbuzz-live",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Mobile-first real-time cricket match centre (Phase 1 foundation)",
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
+  "overrides": {
+    "@prisma/config@7.10.1": {
+      "effect": "3.22.1"
+    },
+    "prisma@7.10.1": {
+      "mysql2": "3.25.0"
+    }
+  },
+  "engines": {
+    "node": ">=22.0.0",
+    "npm": ">=9.0.0"
+  },
+  "scripts": {
+    "db:up": "docker compose -f docker-compose.dev.yml up -d --wait",
+    "db:stop": "docker compose -f docker-compose.dev.yml stop",
+    "db:down": "docker compose -f docker-compose.dev.yml down",
+    "db:status": "docker compose -f docker-compose.dev.yml ps",
+    "dev:backend": "npm run dev --workspace=backend",
+    "dev:frontend": "npm run dev --workspace=frontend",
+    "dev": "sh -c 'trap \"kill 0\" INT TERM EXIT; npm run dev:backend & npm run dev:frontend & wait'",
+    "build:backend": "npm run build --workspace=backend",
+    "build:frontend": "npm run build --workspace=frontend",
+    "build": "npm run build:backend && npm run build:frontend",
+    "typecheck:backend": "npm run typecheck --workspace=backend",
+    "typecheck:frontend": "npm run typecheck --workspace=frontend",
+    "typecheck": "npm run typecheck:backend && npm run typecheck:frontend",
+    "lint:backend": "npm run lint --workspace=backend",
+    "lint:frontend": "npm run lint --workspace=frontend",
+    "lint": "npm run lint:backend && npm run lint:frontend",
+    "test:backend": "npm run test --workspace=backend",
+    "test:frontend": "npm run test --workspace=frontend",
+    "test": "npm run test:backend && npm run test:frontend",
+    "prisma:validate": "npm run prisma:validate --workspace=backend",
+    "prisma:generate": "npm run prisma:generate --workspace=backend"
+  }
+}

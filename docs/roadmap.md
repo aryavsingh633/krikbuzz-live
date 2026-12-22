@@ -55,7 +55,7 @@
 ### Phase 4 — Always-Live Ball Simulator (M2)
 - **Objective:** Implement persistent, looping, single-leader simulator generating valid balls every ~2.0s (≤3.0s) with admin step control.
 - **Milestones:** `simulator_leases` with fencing epoch, seeded weighted generator, transactional `stepDelivery()`, restart state reconstruction, cycle rollover (no `seq` reset), `GET /api/matches`, `GET /api/matches/:id`, `GET /api/matches/:id/balls?since=seq`, admin `POST /api/matches/:id/simulate`.
-- **Acceptance Criteria:** Simulator ticks continuously with 0 clients; `seq` survives restart and cycle rollover; duplicate simulator blocked by transactional lease+fencing; ≥99% normal-op intervals ≤ 3.0s; `FAN` gets `403` on `/simulate`.
+- **Acceptance Criteria:** Simulator ticks continuously with 0 clients; `seq` survives restart and cycle rollover; duplicate simulator blocked by transactional lease+fencing; satisfies official ≤ 3.0s delivery interval requirement; `FAN` gets `403` on `/simulate`.
 - **Verification:** Automated simulator, restart, cycle rollover, lease & API contract tests.
 - **Deliverables:** `modules/simulator/`, `modules/matches/`, integration tests.
 

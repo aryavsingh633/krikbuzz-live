@@ -107,7 +107,7 @@
 | Req | Measurable Pass Threshold |
 |---|---|
 | M1 | 100% of auth/RBAC tests pass; 0 ways to self-assign `ADMIN` |
-| M2 | 100% scoring tests pass; `seq` strictly monotonic across restart & cycle rollover; ≥99% normal-op intervals ≤ 3.0s |
+| M2 | 100% scoring tests pass; `seq` strictly monotonic across restart & cycle rollover; consecutive deliveries satisfy the official ≤ 3.0s requirement (not relaxed to a 99% target) |
 | M3 | 50 concurrent WS clients receive 100% of balls, 0 gaps/dupes, max latency < 1,000 ms |
 | M4 | Parallel submit race allows exactly 1 row; duplicate settlement yields 0 extra points |
 | M5 | 6th chat in 10s = `429`; abusive = `422` (not saved/broadcast); outage = `503` |

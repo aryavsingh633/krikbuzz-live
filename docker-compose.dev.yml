@@ -1,0 +1,30 @@
+# Krikbuzz Live — Local Development PostgreSQL Only
+# Uses a project-specific service/container/volume name and binds strictly to localhost.
+# Port defaults to 5434 to avoid conflicting with existing PostgreSQL services (e.g. 5433).
+
+name: krikbuzz-live-dev
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: krikbuzz-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-krikbuzz_dev}
+      POSTGRES_USER: ${POSTGRES_USER:-krikbuzz}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in root .env}
+    ports:
+      # Bind only to loopback so PostgreSQL is never exposed to the public network.
+      - "127.0.0.1:${POSTGRES_PORT:-5434}:5432"
+    volumes:
+      - krikbuzz_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  krikbuzz_pg_data:
+    name: krikbuzz_pg_data

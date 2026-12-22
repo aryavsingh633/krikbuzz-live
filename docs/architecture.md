@@ -199,7 +199,7 @@ krikbuzz-live/
 
 ### Goals & Measurable Acceptance Criteria
 - Configurable target interval: **2,000 ms** (`SIMULATOR_INTERVAL_MS=2000`, clamped to `≤ 2,500 ms` so normal timer jitter + short DB commit time remain within the **≤ 3,000 ms normal-operation requirement**).
-- *Note:* An absolute wall-clock guarantee is impossible across hard infrastructure outages (e.g., PostgreSQL down, host freeze); therefore the measurable criterion is **≥99% of consecutive deliveries under normal operating conditions complete within ≤ 3,000 ms**, verified by automated interval tests and continuous runtime logging.
+- *Important reminder for Phase 4:* The official **maximum 3-second delivery interval** requirement must **not** be replaced by a 99% monitoring target. The rolling interval monitor supplements (and never relaxes) the official requirement; target interval remains configurable at `2,000 ms` with strict alerting on any gap `> 3,000 ms`.
 - Runs continuously from server boot, even with **0 connected clients**.
 - Explicitly labels generated `demo` match data (**T20, India vs Australia**) as **simulated** (`is_simulated: true`) — never presented as real international scores.
 - Prevents duplicate simulator execution and recovers cleanly after restarts.

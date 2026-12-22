@@ -86,7 +86,7 @@
 ### Worker Crash Recovery & Queue Backlog Monitoring
 - **Crash recovery:** if a worker crashes mid-request, `lease_until` expires after 60s and the next claim cycle reclaims the job cleanly.
 - **Backlog monitoring:** log periodic queue stats (`pendingCount`, `processingCount`, `failedCount`, `oldestPendingAgeSec`). Emit warnings when `pendingCount > 50` or `oldestPendingAgeSec > 60s` or `failedCount` increments.
-- **Backpressure:** if OpenRouter throttles (`429`) or is down, jobs back off while the **live scoreboard continues ticking uninterrupted**.
+- **Phase 8 ownership reminder:** Every claimed `ai_jobs` row MUST carry a unique ownership token (`worker_id`) and/or fencing token verified on completion/retry updates so a slow or crashed stale worker can never overwrite a reclaimed job.
 
 ---
 

@@ -65,7 +65,7 @@ What if the delivery transaction commits ball `144` to PostgreSQL, and then an e
   ORDER BY seq ASC LIMIT 500;
   ```
 - Any committed-but-unbroadcast rows are immediately published to `LIVE` clients (or buffered into `REPLAYING` clients) in strict ascending `seq` order, advancing `lastBroadcastSeq`.
-- **Result:** a committed delivery can **never** stay permanently unbroadcast—without needing Redis or an external message broker prior to G1!
+- **Primary vs recovery path (Phase 5 reminder):** Immediate post-commit WebSocket broadcasting remains the **primary** delivery path; the `lastBroadcastSeq` PostgreSQL reconciliation sweep is strictly a **recovery mechanism** for missed broadcasts, never a replacement for immediate fan-out.
 
 #### Failure Scenario Matrix
 

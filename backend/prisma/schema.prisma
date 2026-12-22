@@ -1,0 +1,12 @@
+// Krikbuzz Live — Prisma Schema (Phase 1 Foundation)
+// Application tables (users, teams, matches, cycles, innings, deliveries, etc.)
+// and initial migrations are intentionally deferred to Phase 2.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
