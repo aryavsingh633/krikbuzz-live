@@ -79,13 +79,15 @@
         "currentInnings": {
           "inningsNumber": 1,
           "battingTeam": "IND",
+          "bowlingTeam": "AUS",
           "runs": 84,
           "wickets": 2,
           "overs": "9.4",
           "legalBalls": 58,
           "runRate": 8.69,
           "target": null,
-          "requiredRunRate": null
+          "requiredRunRate": null,
+          "isFreeHit": false
         }
       }
     ]
@@ -97,8 +99,8 @@
 - **`GET /api/matches/:id/balls?since=<seq>`**
 - **Auth:** Public.
 - **Query Params:**
-  - `since` (optional, default `0`): non-negative integer. Returns every delivery where `seq > since` in **ascending `seq` order**.
-  - `limit` (optional): positive integer cap for frontend pagination (when omitted by evaluator, return all rows after `since` — capped at a safe max e.g. `5000` with documented note if history is huge, never omitting recent evaluator sequences).
+  - `since` (optional, default `0`): non-negative integer (`0..Number.MAX_SAFE_INTEGER`). Returns every delivery where `seq > since` in **ascending `seq` order**.
+- **Consistency & Streaming (Phase 4 audited):** captures `matches.last_seq` watermark first, then streams `{"balls":[...]}` directly in `1,000`-row flat SQL `JOIN` batches **without** holding a DB transaction open across slow HTTP writes (with `drain` backpressure and disconnect abort; safe because `last_seq` and immutable `ball_deliveries` commit atomically). Never silently truncates history.
 - **Response (`200`):**
   ```json
   {
@@ -111,34 +113,40 @@
         "innings": 1,
         "over": 10,
         "ballInOver": 5,
+        "deliveryIndexInOver": 5,
         "isLegal": true,
         "battingRuns": 4,
         "extraType": "NONE",
         "extraRuns": 0,
+        "wideRuns": 0,
+        "noBallRuns": 0,
+        "byeRuns": 0,
+        "legByeRuns": 0,
         "totalRuns": 4,
+        "isBoundary": true,
+        "completedRuns": 0,
         "isWicket": false,
         "wicketType": null,
         "batter": "V. Kohli",
         "nonStriker": "R. Sharma",
         "bowler": "M. Starc",
+        "dismissedPlayer": null,
         "eventCode": "4",
         "description": "9.5 M. Starc to V. Kohli, FOUR",
-        "commentary": "Crisp cover drive raced to the boundary.",
+        "commentary": null,
         "score": {
           "runs": 88,
           "wickets": 2,
           "overs": "9.5",
           "legalBalls": 59,
-          "runRate": 8.95,
-          "target": null,
-          "requiredRunRate": null
+          "runRate": 8.95
         },
         "createdAt": "2026-12-22T12:00:02.120Z"
       }
     ]
   }
   ```
-  *`commentary` is `null` until async AI worker completes and attaches it.*
+  *`commentary` is `null` until Phase 8 async AI worker completes and attaches it.*
 - **DB Ops:** Indexed `SELECT` on `ball_deliveries` LEFT JOIN `ai_commentary` + `players`.
 - **Errors:** `400` invalid `since` value, `404` unknown match ID.
 
@@ -252,7 +260,7 @@
 - **`POST /api/matches/:id/simulate`**
 - **Auth:** Bearer token required.
 - **Authorization:** **`role === "ADMIN"`** (`401` if unauthenticated, `403` if `FAN`).
-- **Request (optional):** empty `{}` or `{"action":"step"}` (default), or `{"action":"pause"}` / `{"action":"resume"}`.
+- **Request (optional, Phase 4):** empty body or `{"action":"step"}` (default). `pause`/`resume` are reserved for future admin controls if needed.
 - **Response (`200`):**
   ```json
   {

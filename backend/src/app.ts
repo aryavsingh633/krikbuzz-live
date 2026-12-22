@@ -6,8 +6,12 @@ import {
   type AuthRateLimiter,
 } from './middleware/auth-rate-limit.js';
 import { createAuthenticate } from './middleware/authenticate.js';
+import { authorize } from './middleware/authorize.js';
 import { createAuthRouter } from './modules/auth/auth.routes.js';
 import { createAuthService } from './modules/auth/auth.service.js';
+import { createMatchesRouter } from './modules/matches/matches.routes.js';
+import { createMatchesService } from './modules/matches/matches.service.js';
+import { DEMO_MATCH_ID, SimulatorService } from './modules/simulator/index.js';
 import { AppError } from './utils/errors.js';
 
 export interface CreateAppOptions {
@@ -26,6 +30,8 @@ export interface CreateAppOptions {
     | 'authMaxConcurrentBcrypt'
   >;
   rateLimiter?: AuthRateLimiter;
+  /** Optional shared SimulatorService for the demo match (ensures API & scheduler share cache). */
+  demoSimulatorService?: SimulatorService;
 }
 
 /**
@@ -46,6 +52,7 @@ export function createApp(options: CreateAppOptions = {}) {
   });
 
   if (options.prisma && options.env) {
+    const prisma = options.prisma;
     const jwtConfig = {
       secret: options.env.jwtSecret,
       expiresIn: options.env.jwtExpiresIn,
@@ -53,11 +60,11 @@ export function createApp(options: CreateAppOptions = {}) {
       audience: options.env.jwtAudience,
     };
     const authService = createAuthService(
-      options.prisma,
+      prisma,
       jwtConfig,
       options.env.bcryptRounds,
     );
-    const authenticate = createAuthenticate(options.prisma, jwtConfig);
+    const authenticate = createAuthenticate(prisma, jwtConfig);
     const rateLimiter =
       options.rateLimiter ??
       createAuthRateLimiter({
@@ -74,6 +81,29 @@ export function createApp(options: CreateAppOptions = {}) {
         authenticate,
         signupRateLimit: rateLimiter.signup,
         loginRateLimit: rateLimiter.login,
+      }),
+    );
+
+    const simulatorServices = new Map<string, SimulatorService>();
+    if (options.demoSimulatorService) {
+      simulatorServices.set(DEMO_MATCH_ID, options.demoSimulatorService);
+    }
+    const getSimulatorService = (matchId: string) => {
+      let existing = simulatorServices.get(matchId);
+      if (!existing) {
+        existing = new SimulatorService(prisma, matchId);
+        simulatorServices.set(matchId, existing);
+      }
+      return existing;
+    };
+
+    const matchesService = createMatchesService(prisma, getSimulatorService);
+    app.use(
+      '/api/matches',
+      createMatchesRouter({
+        matchesService,
+        authenticate,
+        authorizeAdmin: authorize('ADMIN'),
       }),
     );
   }

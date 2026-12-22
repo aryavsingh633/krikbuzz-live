@@ -81,14 +81,14 @@
 
 ---
 
-## 6. Database Field Mapping & Proposed Phase 4 Schema Gaps
+## 6. Database Field Mapping & Phase 4 Schema Migration (Applied)
 
 Domain outputs map cleanly to `matches`, `match_cycles`, `innings`, `ball_deliveries`, `over_results`, `teams`, and `players`.
 
 > **Sequence rule:** `toSafeSeqNumber(seq)` converts `BIGINT` to JSON-safe JS integer and throws `UNSAFE_INTEGER` outside `0..Number.MAX_SAFE_INTEGER`. Authoritative sequence allocation belongs to Phase 4 PostgreSQL transactions, never to the scoring engine.
 
-### Approved-in-Principle Phase 4 Schema Migration Proposal
-*(Not created or applied in Phase 3; both existing migrations remain untouched. Full DDL spec in [`database-design.md`](./database-design.md) §7.)*
+### Phase 4 Schema Migration (Applied)
+*(Applied via `20261222154356_add_lossless_delivery_fields_and_hit_wicket`; both Phase 2 migrations remain untouched. Full DDL spec in [`database-design.md`](./database-design.md) §7.)*
 
 1. **`WicketType` enum:** add `'HIT_WICKET'`.
 2. **`ball_deliveries` extra split:** add `wide_runs`, `no_ball_runs`, `bye_runs`, `leg_bye_runs` (`SMALLINT NOT NULL DEFAULT 0`) with `CHECK (extra_runs = wide_runs + no_ball_runs + bye_runs + leg_bye_runs)`.

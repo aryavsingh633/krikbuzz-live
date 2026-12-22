@@ -96,4 +96,23 @@ describe('parseEnv', () => {
       }),
     ).toThrow(/BCRYPT_ROUNDS must be an integer between 4 and 15/);
   });
+
+  it('validates simulator interval and lease timing relationships', () => {
+    expect(() =>
+      parseEnv({
+        DATABASE_URL: 'postgresql://user:pass@localhost:5434/db',
+        JWT_SECRET: VALID_SECRET,
+        SIMULATOR_INTERVAL_MS: '3500',
+      }),
+    ).toThrow(/SIMULATOR_INTERVAL_MS/);
+
+    expect(() =>
+      parseEnv({
+        DATABASE_URL: 'postgresql://user:pass@localhost:5434/db',
+        JWT_SECRET: VALID_SECRET,
+        SIMULATOR_LEASE_DURATION_MS: '5000',
+        SIMULATOR_LEASE_RENEW_INTERVAL_MS: '3000',
+      }),
+    ).toThrow(/strictly less than half/);
+  });
 });

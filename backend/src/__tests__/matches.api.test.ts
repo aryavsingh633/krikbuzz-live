@@ -1,0 +1,177 @@
+import { randomUUID } from 'node:crypto';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createApp } from '../app.js';
+import { createDatabase, type DatabaseHandle } from '../db/prisma.js';
+import { createAuthRateLimiter, type AuthRateLimiter } from '../middleware/auth-rate-limit.js';
+import { hashPassword } from '../modules/auth/password.js';
+import { ensureMatchInitialized } from '../modules/simulator/index.js';
+import { getTestDatabaseUrl } from './test-db.js';
+
+const TEST_ENV = {
+  jwtSecret: 'matches-api-test-jwt-secret-with-more-than-thirty-two-bytes',
+  jwtExpiresIn: '24h',
+  jwtIssuer: 'krikbuzz-live',
+  jwtAudience: 'krikbuzz-live-api',
+  bcryptRounds: 4,
+  trustProxy: false,
+  authRateLimitWindowMs: 60_000,
+  authRateLimitMaxIp: 100,
+  authRateLimitMaxLoginAccount: 50,
+  authMaxConcurrentBcrypt: 20,
+};
+
+describe('matches & admin simulate APIs (krikbuzz_test)', () => {
+  const runId = randomUUID().slice(0, 8);
+  const matchId = `api-match-${runId}`;
+  const fanEmail = `match-fan-${runId}@example.com`;
+  const adminEmail = `match-admin-${runId}@example.com`;
+
+  let db: DatabaseHandle;
+  let rateLimiter: AuthRateLimiter;
+  let server: Server;
+  let baseUrl: string;
+  let fanToken = '';
+  let adminToken = '';
+  let adminId = '';
+
+  beforeAll(async () => {
+    db = createDatabase(getTestDatabaseUrl());
+    await ensureMatchInitialized(db.prisma, matchId, { title: 'API Match Test', maxOvers: 2 });
+
+    rateLimiter = createAuthRateLimiter({
+      windowMs: TEST_ENV.authRateLimitWindowMs,
+      maxIpRequests: TEST_ENV.authRateLimitMaxIp,
+      maxLoginAccountRequests: TEST_ENV.authRateLimitMaxLoginAccount,
+      maxConcurrentAuthOps: TEST_ENV.authMaxConcurrentBcrypt,
+    });
+
+    server = createServer(createApp({ prisma: db.prisma, env: TEST_ENV, rateLimiter }));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const fanRes = await fetch(`${baseUrl}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: fanEmail, password: 'FanPassword123', name: 'Match Fan' }),
+    });
+    fanToken = ((await fanRes.json()) as { token: string }).token;
+
+    const adminHash = await hashPassword('AdminPassword123', TEST_ENV.bcryptRounds);
+    const admin = await db.prisma.user.create({
+      data: { email: adminEmail, passwordHash: adminHash, name: 'Match Admin', role: 'ADMIN' },
+    });
+    adminId = admin.id;
+    const adminLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: adminEmail, password: 'AdminPassword123' }),
+    });
+    adminToken = ((await adminLogin.json()) as { token: string }).token;
+  });
+
+  afterAll(async () => {
+    rateLimiter?.close();
+    if (server) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    await db.prisma.ballDelivery.deleteMany({ where: { matchId } });
+    const cycles = await db.prisma.matchCycle.findMany({ where: { matchId }, select: { id: true } });
+    const cycleIds = cycles.map((c) => c.id);
+    if (cycleIds.length > 0) {
+      await db.prisma.overResult.deleteMany({ where: { matchCycleId: { in: cycleIds } } });
+      await db.prisma.match.update({ where: { id: matchId }, data: { currentCycleId: null } });
+      await db.prisma.innings.deleteMany({ where: { matchCycleId: { in: cycleIds } } });
+      await db.prisma.matchCycle.deleteMany({ where: { id: { in: cycleIds } } });
+    }
+    await db.prisma.simulatorLease.deleteMany({ where: { matchId } });
+    await db.prisma.match.deleteMany({ where: { id: matchId } });
+    await db.prisma.user.deleteMany({ where: { email: { in: [fanEmail, adminEmail] } } });
+    await db.disconnect();
+  });
+
+  it('enforces 401/403/400/404 on POST /api/matches/:id/simulate and allows concurrent ADMIN steps', async () => {
+    expect((await fetch(`${baseUrl}/api/matches/${matchId}/simulate`, { method: 'POST' })).status).toBe(401);
+    expect(
+      (
+        await fetch(`${baseUrl}/api/matches/${matchId}/simulate`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${fanToken}` },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await fetch(`${baseUrl}/api/matches/${matchId}/simulate`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'reset' }),
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await fetch(`${baseUrl}/api/matches/does-not-exist/simulate`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminToken}` },
+        })
+      ).status,
+    ).toBe(404);
+
+    // Concurrent ADMIN requests serialize cleanly with unique increasing seq values
+    const [r1, r2, r3] = await Promise.all(
+      [1, 2, 3].map(() =>
+        fetch(`${baseUrl}/api/matches/${matchId}/simulate`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'step' }),
+        }),
+      ),
+    );
+    expect([r1!.status, r2!.status, r3!.status]).toStrictEqual([200, 200, 200]);
+    const b1 = ((await r1!.json()) as { ball: { seq: number } }).ball.seq;
+    const b2 = ((await r2!.json()) as { ball: { seq: number } }).ball.seq;
+    const b3 = ((await r3!.json()) as { ball: { seq: number } }).ball.seq;
+    expect([b1, b2, b3].sort((a, b) => a - b)).toStrictEqual([1, 2, 3]);
+  });
+
+  it('serves GET /api/matches and GET /api/matches/:id/balls?since= accurately', async () => {
+    const matchesRes = await fetch(`${baseUrl}/api/matches`);
+    expect(matchesRes.status).toBe(200);
+    const matchesBody = (await matchesRes.json()) as { matches: Array<Record<string, unknown>> };
+    const found = matchesBody.matches.find((m) => m.id === matchId);
+    expect(found).toBeDefined();
+    expect(found!.isSimulated).toBe(true);
+    expect(found!.lastSeq).toBe(3);
+    expect(found!.ownerId).toBeUndefined(); // Never leak internal lease state
+
+    const allRes = await fetch(`${baseUrl}/api/matches/${matchId}/balls?since=0`);
+    expect(allRes.status).toBe(200);
+    const allBody = (await allRes.json()) as { balls: Array<{ type: string; seq: number }> };
+    expect(allBody.balls.map((b) => b.seq)).toStrictEqual([1, 2, 3]);
+    expect(allBody.balls.every((b) => b.type === 'ball')).toBe(true);
+
+    const catchUpRes = await fetch(`${baseUrl}/api/matches/${matchId}/balls?since=1`);
+    const catchUpBody = (await catchUpRes.json()) as { balls: Array<{ seq: number }> };
+    expect(catchUpBody.balls.map((b) => b.seq)).toStrictEqual([2, 3]);
+
+    const emptyRes = await fetch(`${baseUrl}/api/matches/${matchId}/balls?since=3`);
+    expect(await emptyRes.json()).toStrictEqual({ balls: [] });
+
+    // Validation & 404
+    expect((await fetch(`${baseUrl}/api/matches/${matchId}/balls?since=-1`)).status).toBe(400);
+    expect((await fetch(`${baseUrl}/api/matches/${matchId}/balls?since=abc`)).status).toBe(400);
+    expect((await fetch(`${baseUrl}/api/matches/missing-match/balls?since=0`)).status).toBe(404);
+  });
+
+  it('blocks revoked ADMIN immediately on POST /api/matches/:id/simulate', async () => {
+    await db.prisma.user.update({ where: { id: adminId }, data: { role: 'FAN' } });
+    const res = await fetch(`${baseUrl}/api/matches/${matchId}/simulate`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(res.status).toBe(403);
+  });
+});

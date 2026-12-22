@@ -2,9 +2,9 @@
 
 A mobile-first, real-time cricket match centre with live ball-by-ball updates, fan predictions, moderation-backed chat, and grounded AI commentary (India AI Open Round 2 — Full Stack Developer: Build).
 
-> **Current Status:** Phase 2 complete (PostgreSQL core schema, initial migration, JWT + bcrypt authentication, RBAC middleware, auth rate limiting, admin initialization CLI, and minimal `/login` & `/signup` pages).
-> Cricket scoring engine, always-live simulator, WebSockets, predictions, chat, and AI features are planned for Phases 3–8.
-> Future `demo` match data (T20, India vs Australia) will be explicitly labeled as **simulated**.
+> **Current Status:** Phase 4 complete (PostgreSQL core schema + lossless Phase 4 migration, JWT + bcrypt authentication & RBAC, pure TypeScript MCC-aligned T20 scoring engine, always-live `demo` simulator with PostgreSQL lease + fencing epoch, restart recovery, and official match/ball/admin-simulate REST APIs).
+> Realtime WebSockets (`ws`), predictions & leaderboard, fan chat moderation, and AI commentary / Ask the Match are planned for Phases 5–8.
+> The permanent `demo` match (T20, India vs Australia) is explicitly marked `isSimulated: true` and uses fictional/simulated data, not real international cricket scores.
 
 ---
 
@@ -67,6 +67,7 @@ Key authentication environment variables:
 - `BCRYPT_ROUNDS` (`12` default; tune on target EC2 CPU)
 - `TRUST_PROXY` (`false` locally so forged `X-Forwarded-For` headers are ignored; set `1` behind a single Nginx proxy in production)
 - `AUTH_RATE_LIMIT_WINDOW_MS` (`60000`), `AUTH_RATE_LIMIT_MAX_IP` (`20`), `AUTH_RATE_LIMIT_MAX_LOGIN_ACCOUNT` (`10`), `AUTH_MAX_CONCURRENT_BCRYPT` (`8`)
+- `SIMULATOR_ENABLED` (`true`), `SIMULATOR_INTERVAL_MS` (`2000`, clamped `100..2500` so normal jitter stays below the official `3000ms` cadence), `SIMULATOR_LEASE_DURATION_MS` (`10000`), `SIMULATOR_LEASE_RENEW_INTERVAL_MS` (`3000`, must be `< duration / 2`)
 - `TEST_DATABASE_URL` (separate local database ending in `_test`, e.g., `krikbuzz_test`)
 
 ### 5. Create the test database, apply migrations & generate Prisma client
@@ -75,7 +76,8 @@ Key authentication environment variables:
 docker exec krikbuzz-postgres createdb -U krikbuzz krikbuzz_test
 
 # Apply versioned migrations to dev and test databases
-# (Currently: 20261222133802_init_core_schema, 20261222134948_harden_fks_and_ai_job_fencing)
+# (Currently: 20261222133802_init_core_schema, 20261222134948_harden_fks_and_ai_job_fencing,
+#  20261222154356_add_lossless_delivery_fields_and_hit_wicket)
 npm run prisma:migrate:deploy --workspace=backend
 DATABASE_URL="postgresql://krikbuzz:<password>@127.0.0.1:5434/krikbuzz_test?schema=public" npm run prisma:migrate:deploy --workspace=backend
 
@@ -115,6 +117,9 @@ The frontend calls relative `/api/health`; Vite proxies `/api` requests to `http
 | `POST /api/auth/signup` | Creates `FAN` user, returns `201` `{ token, user }` |
 | `POST /api/auth/login` | Verifies credentials, returns `200` `{ token, user }` |
 | `GET /api/auth/me` | Bearer-protected profile check (`Authorization: Bearer <token>`) |
+| `GET /api/matches` | Lists matches incl. permanent `demo` match summary (`isSimulated: true`) |
+| `GET /api/matches/:id/balls?since=<seq>` | Returns every delivery with `seq > since` in ascending order (`RepeatableRead` snapshot) |
+| `POST /api/matches/:id/simulate` | Admin-only (`401` missing auth, `403` `FAN`, `200` `ADMIN`) manual delivery step |
 | `npm run test` | Runs all backend (unit + `krikbuzz_test` integration) & frontend Vitest tests |
 | `npm run build` | Compiles backend (`backend/dist/`) and bundles frontend (`frontend/dist/`) |
 | `npm run prisma:validate` | Validates Prisma schema configuration |

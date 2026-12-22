@@ -286,17 +286,21 @@ erDiagram
 
 ---
 
-## 7. Proposed Phase 4 Forward-Only Schema Migration (Not Yet Applied)
+## 7. Phase 4 Forward-Only Schema Migration (Applied)
 
-To support **lossless deterministic replay** of the Phase 3 scoring engine and O(1) restart recovery (without modifying either existing Phase 2 migration), propose the following additive migration at the start of Phase 4:
+Applied via `backend/prisma/migrations/20261222154356_add_lossless_delivery_fields_and_hit_wicket/migration.sql` (verified on `krikbuzz_dev`, `krikbuzz_test`, and a fresh empty database). Supports **lossless deterministic replay** of the Phase 3 scoring engine and O(1) restart recovery without modifying either existing Phase 2 migration:
 
 | Target | Column / Enum Change | Type & Default | Constraint / Compatibility |
 |---|---|---|---|
 | `WicketType` enum | Add value `HIT_WICKET` | Enum value | Backwards-compatible; matches MCC Law 35 engine support |
-| `ball_deliveries` | `wide_runs`, `no_ball_runs`, `bye_runs`, `leg_bye_runs` | `SMALLINT NOT NULL DEFAULT 0` | `CHECK (wide_runs >= 0 AND no_ball_runs >= 0 AND bye_runs >= 0 AND leg_bye_runs >= 0 AND extra_runs = wide_runs + no_ball_runs + bye_runs + leg_bye_runs)` |
-| `ball_deliveries` | `is_boundary` | `BOOLEAN NOT NULL DEFAULT false` | Distinguishes boundary 4s from rare all-run 4s |
-| `ball_deliveries` | `completed_runs` | `SMALLINT NOT NULL DEFAULT 0` | `CHECK (completed_runs >= 0)` — preserves physical crossings for lossless run-out/wide replay |
-| `ball_deliveries` | `incoming_batter_id` | `UUID NULL` | `FK -> players.id ON DELETE RESTRICT`; `CHECK ((is_wicket = false AND incoming_batter_id IS NULL) OR (is_wicket = true))` (null allowed on 10th wicket / innings end) |
+| `ball_deliveries` | `wide_runs`, `no_ball_runs`, `bye_runs`, `leg_bye_runs` | `SMALLINT NOT NULL DEFAULT 0` | `ball_deliveries_extra_split_chk` (all `>= 0` and sum = `extra_runs`) + `ball_deliveries_extra_mutex_chk` (mutual exclusion & combined `NO_BALL` + bye/leg-bye validity) |
+| `ball_deliveries` | `is_boundary` | `BOOLEAN NOT NULL DEFAULT false` | `ball_deliveries_boundary_chk` — distinguishes boundary 4s/6s from all-run 4s |
+| `ball_deliveries` | `completed_runs` | `SMALLINT NOT NULL DEFAULT 0` | `ball_deliveries_completed_runs_chk` (`>= 0`) — preserves physical crossings for lossless run-out/wide replay |
+| `ball_deliveries` | `incoming_batter_id` | `UUID NULL` | `FK -> players.id ON DELETE RESTRICT`; `ball_deliveries_incoming_batter_chk` (`NULL` when `is_wicket = false`; nullable on 10th wicket) |
 | `innings` | `is_free_hit` | `BOOLEAN NOT NULL DEFAULT false` | O(1) free-hit state on restart recovery (also replayable from `ball_deliveries`) |
 
-*Impact on official API contracts:* **Zero breaking changes** — all additions are internal persistence columns/enum extensions; official JSON fields remain unchanged.
+*Measured sample vs. daily projection (Phase 4, `krikbuzz_test`, `n = 69` real simulated deliveries):*
+- **Measured heap payload (`pg_column_size`):** `243.1 bytes/row` (`ball_deliveries` relation heap `24,576 B` = 3 pages, indexes `65,536 B` across 4 B-tree indexes, total `114,688 B`).
+- **Estimated daily growth at ~43,200 deliveries/day (2s cadence):** ~`11.9 MB/day` heap (incl. ~24B tuple header/alignment) + ~`9–15 MB/day` indexes = **~`21–30 MB/day` total** (plus `<1 MB/day` for `over_results`, `innings`, `match_cycles`). Estimate only — re-measure on production EC2 after sustained multi-day traffic.
+
+*Impact on official API contracts:* **Zero breaking changes** — all additions are additive internal columns/enum values; official JSON keys remain preserved.

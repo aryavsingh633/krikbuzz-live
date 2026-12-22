@@ -11,6 +11,8 @@
 - Uses native Node `ws` library attached to the same `http.Server` as Express via `new WebSocketServer({ noServer: true })` and `server.on('upgrade', ...)`.
 - Why `noServer: true`? Lets us validate path (`/ws`), `Origin` header, `matchId` existence, and integer `since` parameter **before** upgrading the TCP socket (rejecting bad upgrades cleanly with HTTP `400`/`403`/`404`).
 
+> **Phase 4 hook status:** `SimulatorService.onDeliveryCommitted(listener)` already emits `CommittedDeliveryEvent` strictly **after** PostgreSQL commits (errors in listeners are caught and never roll back the delivery). Phase 5 will attach the native `ws` hub to this boundary.
+
 ### Event Schemas (JSON envelopes with `type`)
 
 | Event `type` | Key Payload Fields | Notes |

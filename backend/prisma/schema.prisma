@@ -48,6 +48,7 @@ enum WicketType {
   LBW
   RUN_OUT
   STUMPED
+  HIT_WICKET
 }
 
 enum OverResultStatus {
@@ -135,6 +136,8 @@ model Player {
   nonStrikerDeliveries BallDelivery[] @relation("NonStrikerDeliveries")
   bowledDeliveries     BallDelivery[] @relation("BowlerDeliveries")
   dismissedDeliveries  BallDelivery[] @relation("DismissedDeliveries")
+
+  incomingDeliveries   BallDelivery[] @relation("IncomingBatterDeliveries")
 
   @@unique([teamId, battingOrder])
   @@map("players")
@@ -235,6 +238,7 @@ model Innings {
   nonStrikerId     String?       @map("non_striker_id") @db.Uuid
   currentBowlerId  String?       @map("current_bowler_id") @db.Uuid
   previousBowlerId String?       @map("previous_bowler_id") @db.Uuid
+  isFreeHit        Boolean       @default(false) @map("is_free_hit")
   completedAt      DateTime?     @map("completed_at") @db.Timestamptz(6)
 
   matchCycle     MatchCycle     @relation(fields: [matchCycleId], references: [id], onDelete: Restrict)
@@ -271,10 +275,17 @@ model BallDelivery {
   battingRuns         Int         @default(0) @map("batting_runs") @db.SmallInt
   extraType           ExtraType   @default(NONE) @map("extra_type")
   extraRuns           Int         @default(0) @map("extra_runs") @db.SmallInt
+  wideRuns            Int         @default(0) @map("wide_runs") @db.SmallInt
+  noBallRuns          Int         @default(0) @map("no_ball_runs") @db.SmallInt
+  byeRuns             Int         @default(0) @map("bye_runs") @db.SmallInt
+  legByeRuns          Int         @default(0) @map("leg_bye_runs") @db.SmallInt
   totalRuns           Int         @map("total_runs") @db.SmallInt
+  isBoundary          Boolean     @default(false) @map("is_boundary")
+  completedRuns       Int         @default(0) @map("completed_runs") @db.SmallInt
   isWicket            Boolean     @default(false) @map("is_wicket")
   wicketType          WicketType? @map("wicket_type")
   dismissedPlayerId   String?     @map("dismissed_player_id") @db.Uuid
+  incomingBatterId    String?     @map("incoming_batter_id") @db.Uuid
   scoreRunsAfter      Int         @map("score_runs_after")
   scoreWicketsAfter   Int         @map("score_wickets_after") @db.SmallInt
   legalBallsAfter     Int         @map("legal_balls_after")
@@ -289,6 +300,7 @@ model BallDelivery {
   nonStriker      Player        @relation("NonStrikerDeliveries", fields: [nonStrikerId], references: [id], onDelete: Restrict)
   bowler          Player        @relation("BowlerDeliveries", fields: [bowlerId], references: [id], onDelete: Restrict)
   dismissedPlayer Player?       @relation("DismissedDeliveries", fields: [dismissedPlayerId], references: [id], onDelete: Restrict)
+  incomingBatter  Player?       @relation("IncomingBatterDeliveries", fields: [incomingBatterId], references: [id], onDelete: Restrict)
   commentary      AiCommentary?
 
   @@unique([matchId, seq])

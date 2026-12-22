@@ -437,7 +437,7 @@ describe('database schema CRUD, integrity constraints & transactions (krikbuzz_t
       }),
     ).rejects.toThrow();
 
-    // Valid WIDE, NO_BALL + RUN_OUT (non-striker), BYE, LEG_BYE
+    // Valid WIDE, NO_BALL + RUN_OUT (non-striker), BYE, LEG_BYE (including Phase 4 split columns)
     await db.prisma.ballDelivery.createMany({
       data: [
         {
@@ -456,7 +456,9 @@ describe('database schema CRUD, integrity constraints & transactions (krikbuzz_t
           battingRuns: 0,
           extraType: 'WIDE',
           extraRuns: 2,
+          wideRuns: 2,
           totalRuns: 2,
+          completedRuns: 1,
           scoreRunsAfter: 6,
           scoreWicketsAfter: 0,
           legalBallsAfter: 1,
@@ -479,10 +481,13 @@ describe('database schema CRUD, integrity constraints & transactions (krikbuzz_t
           battingRuns: 4,
           extraType: 'NO_BALL',
           extraRuns: 1,
+          noBallRuns: 1,
+          isBoundary: true,
           totalRuns: 5,
           isWicket: true,
           wicketType: 'RUN_OUT',
           dismissedPlayerId: playerA2Id,
+          incomingBatterId: playerA1Id,
           scoreRunsAfter: 11,
           scoreWicketsAfter: 1,
           legalBallsAfter: 1,
@@ -505,6 +510,8 @@ describe('database schema CRUD, integrity constraints & transactions (krikbuzz_t
           battingRuns: 0,
           extraType: 'BYE',
           extraRuns: 1,
+          byeRuns: 1,
+          completedRuns: 1,
           totalRuns: 1,
           scoreRunsAfter: 12,
           scoreWicketsAfter: 1,
@@ -528,6 +535,8 @@ describe('database schema CRUD, integrity constraints & transactions (krikbuzz_t
           battingRuns: 0,
           extraType: 'LEG_BYE',
           extraRuns: 1,
+          legByeRuns: 1,
+          completedRuns: 1,
           totalRuns: 1,
           scoreRunsAfter: 13,
           scoreWicketsAfter: 1,
@@ -536,6 +545,67 @@ describe('database schema CRUD, integrity constraints & transactions (krikbuzz_t
           description: '1 leg-bye',
         },
       ],
+    });
+
+    // Reject invalid extra_runs split sum
+    await expect(
+      db.prisma.ballDelivery.create({
+        data: {
+          matchId,
+          matchCycleId: cycleId,
+          inningsId,
+          seq: 202n,
+          inningsNumber: 1,
+          overNumber: 1,
+          legalBallInOver: 3,
+          deliveryIndexInOver: 22,
+          isLegal: false,
+          batterId: playerA1Id,
+          nonStrikerId: playerA2Id,
+          bowlerId: playerB1Id,
+          battingRuns: 0,
+          extraType: 'NO_BALL',
+          extraRuns: 3,
+          noBallRuns: 1,
+          byeRuns: 1, // sum 2 != 3 -> must fail CHECK!
+          totalRuns: 3,
+          scoreRunsAfter: 16,
+          scoreWicketsAfter: 1,
+          legalBallsAfter: 3,
+          eventCode: 'Nb2b',
+          description: 'bad split sum',
+        },
+      }),
+    ).rejects.toThrow();
+
+    // Valid combined NO_BALL + BYE + HIT_WICKET support verified in schema
+    await db.prisma.ballDelivery.create({
+      data: {
+        matchId,
+        matchCycleId: cycleId,
+        inningsId,
+        seq: 6n,
+        inningsNumber: 1,
+        overNumber: 1,
+        legalBallInOver: 3,
+        deliveryIndexInOver: 6,
+        isLegal: false,
+        batterId: playerA1Id,
+        nonStrikerId: playerA2Id,
+        bowlerId: playerB1Id,
+        battingRuns: 0,
+        extraType: 'NO_BALL',
+        extraRuns: 3,
+        noBallRuns: 1,
+        byeRuns: 2,
+        completedRuns: 2,
+        totalRuns: 3,
+        scoreRunsAfter: 16,
+        scoreWicketsAfter: 1,
+        legalBallsAfter: 3,
+        eventCode: 'Nb2b',
+        description: 'combined no-ball + 2 byes',
+      },
     });
 
     // Valid VOIDED incomplete over result

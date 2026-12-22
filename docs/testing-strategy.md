@@ -46,6 +46,7 @@
 - Cycle rollover test: simulate end of innings 2, assert new `match_cycle` begins with `cycle_number + 1`, `innings = 1`, `score = 0/0`, and `seq` strictly increases without reset.
 - Simulator lease test: two simulator instances race for the same lease; only 1 commits deliveries; stale `fencing_epoch` transaction rolls back cleanly inside the delivery tx.
 - **Delivery interval verification:** under normal local test conditions (`SIMULATOR_INTERVAL_MS=2000`), collect ≥10 consecutive balls and assert every inter-ball gap is `≤ 3,000 ms` (and rolling monitor logs warning if a simulated slow-DB delay exceeds `3,000 ms`).
+- **Phase 4 verified live cadence (`krikbuzz_test`, 125.10s unattended, 0 clients, `SIMULATOR_INTERVAL_MS=2000`):** `63` consecutive unattended deliveries (`seq 1..63`), `0` gaps, `0` duplicates, `min=1953ms`, `avg=2000.2ms`, `p95=2010ms`, `max=2014ms`, `0` intervals `>3000ms`. Restart resumed cleanly at `seq=66` with `fencing_epoch=2`.
 - DB outage & graceful shutdown test: simulated DB error triggers backoff without crashing; `SIGTERM` releases lease cleanly after in-flight tx finishes.
 
 ### 2.4 WebSocket Replay & 50-Client Fan-Out (M3)

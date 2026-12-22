@@ -14,6 +14,10 @@ export interface AppEnv {
   authRateLimitMaxIp: number;
   authRateLimitMaxLoginAccount: number;
   authMaxConcurrentBcrypt: number;
+  simulatorEnabled: boolean;
+  simulatorIntervalMs: number;
+  simulatorLeaseDurationMs: number;
+  simulatorLeaseRenewIntervalMs: number;
 }
 
 const VALID_NODE_ENVS: ReadonlySet<string> = new Set([
@@ -144,6 +148,43 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     errors,
   );
 
+  const rawSimEnabled = (raw.SIMULATOR_ENABLED ?? 'true').trim().toLowerCase();
+  if (rawSimEnabled !== 'true' && rawSimEnabled !== 'false') {
+    errors.push(`SIMULATOR_ENABLED must be "true" or "false" (received "${raw.SIMULATOR_ENABLED}")`);
+  }
+  const simulatorEnabled = rawSimEnabled !== 'false';
+
+  // Clamp normal interval to <=2500ms so normal jitter remains safely under the official 3000ms cadence.
+  const simulatorIntervalMs = parsePositiveInt(
+    raw.SIMULATOR_INTERVAL_MS,
+    2_000,
+    'SIMULATOR_INTERVAL_MS',
+    100,
+    2_500,
+    errors,
+  );
+  const simulatorLeaseDurationMs = parsePositiveInt(
+    raw.SIMULATOR_LEASE_DURATION_MS,
+    10_000,
+    'SIMULATOR_LEASE_DURATION_MS',
+    2_000,
+    60_000,
+    errors,
+  );
+  const simulatorLeaseRenewIntervalMs = parsePositiveInt(
+    raw.SIMULATOR_LEASE_RENEW_INTERVAL_MS,
+    3_000,
+    'SIMULATOR_LEASE_RENEW_INTERVAL_MS',
+    500,
+    30_000,
+    errors,
+  );
+  if (simulatorLeaseRenewIntervalMs * 2 >= simulatorLeaseDurationMs) {
+    errors.push(
+      'SIMULATOR_LEASE_RENEW_INTERVAL_MS must be strictly less than half of SIMULATOR_LEASE_DURATION_MS',
+    );
+  }
+
   if (errors.length > 0) {
     throw new Error(`Invalid environment configuration:\n- ${errors.join('\n- ')}`);
   }
@@ -162,5 +203,9 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     authRateLimitMaxIp,
     authRateLimitMaxLoginAccount,
     authMaxConcurrentBcrypt,
+    simulatorEnabled,
+    simulatorIntervalMs,
+    simulatorLeaseDurationMs,
+    simulatorLeaseRenewIntervalMs,
   };
 }

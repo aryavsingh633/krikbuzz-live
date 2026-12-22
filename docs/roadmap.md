@@ -8,7 +8,7 @@
 | **1** | Project Initialization & Dev Environment | Mandatory | 0 | Node, npm, TS, React, Vite, React Router DOM, Tailwind, Vitest, Docker (Postgres) |
 | **2** | Database Schema & Authentication (M1) | Mandatory | 1 | PostgreSQL, Prisma, Express, bcrypt, JWT |
 | **3** | Pure Cricket Scoring Engine (M2) | Mandatory | 1 | Strict TypeScript, Vitest |
-| **4** | Always-Live Ball Simulator (M2) | Mandatory | 2, 3 | Node timer, Prisma tx, DB lease |
+| **4** | Always-Live Ball Simulator (M2) | Mandatory — **Complete** | 2, 3 | Node timer, Prisma tx, DB lease |
 | **5** | Realtime WebSockets & Replay (M3) | Mandatory | 4 | Native `ws`, PostgreSQL replay |
 | **6** | Predictions & Live Leaderboard (M4) | Mandatory | 4, 5 | Prisma tx + constraints, WS events |
 | **7** | Fan Chat & AI Moderation (M5) | Mandatory | 2, 5 | In-memory limiter, OpenRouter `fetch`, WS |

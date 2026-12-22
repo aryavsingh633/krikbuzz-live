@@ -1,0 +1,462 @@
+import { performance } from 'node:perf_hooks';
+import type { PrismaClient } from '../../generated/prisma/client.js';
+import {
+  applyDelivery,
+  calculateMatchResult,
+  createInningsState,
+  prepareSecondInnings,
+  toSafeSeqNumber,
+  verifyInningsInvariants,
+  type MatchResultOutcome,
+} from '../scoring/index.js';
+import { DEFAULT_TX_MAX_WAIT_MS, DEFAULT_TX_TIMEOUT_MS } from './simulator.config.js';
+import { generateNextDelivery } from './simulator.generator.js';
+import { verifyLeaseInTransaction } from './simulator.lease.js';
+import { toBallDeliveryCreateData, toDbPredictionBucket } from './simulator.persistence.js';
+import { recoverActiveMatchContext } from './simulator.recovery.js';
+import type {
+  ActiveMatchContext,
+  CommittedDeliveryEvent,
+  DeliveryCommittedListener,
+  StepDeliveryOptions,
+  StepDeliveryResult,
+} from './simulator.types.js';
+
+export class LeaseLostError extends Error {
+  constructor(matchId: string) {
+    super(`Simulator lease lost or stale fencing epoch for match "${matchId}"`);
+    this.name = 'LeaseLostError';
+  }
+}
+
+export class MatchNotFoundError extends Error {
+  constructor(matchId: string) {
+    super(`Match "${matchId}" not found`);
+    this.name = 'MatchNotFoundError';
+  }
+}
+
+export class StaleStateError extends Error {
+  constructor(expected: bigint, actual: bigint) {
+    super(`Expected lastSeq ${expected.toString()}, but DB has ${actual.toString()}`);
+    this.name = 'StaleStateError';
+  }
+}
+
+export class OverResultConflictError extends Error {
+  constructor(inningsId: string, overNumber: number, detail: string) {
+    super(
+      `Conflicting existing over_results row for innings=${inningsId} over=${overNumber}: ${detail}`,
+    );
+    this.name = 'OverResultConflictError';
+  }
+}
+
+/**
+ * Coordinates authoritative transactional delivery processing for a single match.
+ * - Uses consistent lock ordering: ALWAYS lock `matches` row FOR UPDATE first.
+ * - Verifies simulator lease + fencing epoch INSIDE the delivery transaction.
+ * - Caches active InningsState for O(P) incremental scoring, updating cache ONLY after commit.
+ * - Emits post-commit listener events strictly after commit (never rolls back on listener error).
+ */
+export class SimulatorService {
+  private cachedContext: ActiveMatchContext | null = null;
+  private readonly listeners: Set<DeliveryCommittedListener> = new Set();
+
+  constructor(
+    private readonly prisma: PrismaClient,
+    private readonly matchId: string,
+  ) {}
+
+  onDeliveryCommitted(listener: DeliveryCommittedListener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  /** Clears cached state so the next step/recovery reloads authoritatively from PostgreSQL. */
+  invalidateCache(): void {
+    this.cachedContext = null;
+  }
+
+  async recover(): Promise<ActiveMatchContext> {
+    const context = await this.prisma.$transaction(
+      (tx) => recoverActiveMatchContext(tx, this.matchId),
+      { maxWait: DEFAULT_TX_MAX_WAIT_MS, timeout: DEFAULT_TX_TIMEOUT_MS },
+    );
+    this.cachedContext = context;
+    return context;
+  }
+
+  async stepDelivery(options: StepDeliveryOptions = {}): Promise<StepDeliveryResult> {
+    const txStart = performance.now();
+    let txResult: {
+      event: CommittedDeliveryEvent;
+      nextContext: ActiveMatchContext;
+      nextInningsCreated: boolean;
+      nextCycleCreated: boolean;
+    };
+
+    try {
+      txResult = await this.prisma.$transaction(
+        async (tx) => {
+          // 1. Always lock the authoritative matches row first (consistent deadlock-free order).
+          const lockedRows = await tx.$queryRaw<
+            Array<{ id: string; last_seq: bigint; current_cycle_id: string | null }>
+          >`
+            SELECT id, last_seq, current_cycle_id
+            FROM matches
+            WHERE id = ${this.matchId}
+            FOR UPDATE
+          `;
+          const lockedMatch = lockedRows[0];
+          if (!lockedMatch) {
+            throw new MatchNotFoundError(this.matchId);
+          }
+
+          // 2. For background simulator ticks, verify ownership + fencing epoch INSIDE this tx.
+          if (options.lease) {
+            const validLease = await verifyLeaseInTransaction(
+              tx,
+              this.matchId,
+              options.lease.ownerId,
+              options.lease.fencingEpoch,
+            );
+            if (!validLease) {
+              throw new LeaseLostError(this.matchId);
+            }
+          }
+
+          // 3. Optional optimistic sequence guard.
+          if (
+            options.expectedLastSeq !== undefined &&
+            lockedMatch.last_seq !== options.expectedLastSeq
+          ) {
+            throw new StaleStateError(options.expectedLastSeq, lockedMatch.last_seq);
+          }
+
+          // 4. Use cached active state only when lastSeq matches DB; otherwise recover from DB.
+          let ctx = this.cachedContext;
+          if (
+            !ctx ||
+            ctx.lastSeq !== lockedMatch.last_seq ||
+            ctx.cycleId !== lockedMatch.current_cycle_id ||
+            ctx.inningsState.status !== 'LIVE'
+          ) {
+            ctx = await recoverActiveMatchContext(tx, this.matchId);
+          }
+
+          // 5. Allocate next monotonic permanent sequence (never resets across innings/cycles).
+          const nextSeq = lockedMatch.last_seq + 1n;
+          const safeSeq = toSafeSeqNumber(nextSeq);
+
+          // 6. Generate & score delivery using Phase 3 pure scoring engine.
+          const generated = options.deliveryGenerator
+            ? options.deliveryGenerator(ctx.inningsState)
+            : generateNextDelivery(ctx.inningsState, options.random);
+          const deliveryInput = { ...generated.input, seq: nextSeq };
+          const outcome = applyDelivery(ctx.inningsState, deliveryInput);
+          verifyInningsInvariants(outcome.state);
+
+          // 7. Persist immutable BallDelivery row with lossless Phase 4 fields.
+          const now = new Date();
+          await tx.ballDelivery.create({
+            data: toBallDeliveryCreateData({
+              matchId: this.matchId,
+              matchCycleId: ctx.cycleId,
+              inningsId: ctx.inningsId,
+              seq: nextSeq,
+              delivery: outcome.delivery,
+              completedRuns: generated.completedRuns,
+              incomingBatterId: generated.incomingBatterId,
+            }),
+          });
+
+          // 8. Persist updated active Innings aggregates.
+          await tx.innings.update({
+            where: { id: ctx.inningsId },
+            data: {
+              status: outcome.inningsCompleted ? 'COMPLETED' : 'LIVE',
+              totalRuns: outcome.state.totalRuns,
+              wickets: outcome.state.wickets,
+              legalBalls: outcome.state.legalBalls,
+              extrasTotal: outcome.state.extras.total,
+              wides: outcome.state.extras.wides,
+              noBalls: outcome.state.extras.noBalls,
+              byes: outcome.state.extras.byes,
+              legByes: outcome.state.extras.legByes,
+              strikerId: outcome.state.strikerId,
+              nonStrikerId: outcome.state.nonStrikerId,
+              currentBowlerId: outcome.state.currentBowlerId,
+              previousBowlerId: outcome.state.previousBowlerId,
+              isFreeHit: outcome.state.freeHit,
+              completedAt: outcome.inningsCompleted ? now : null,
+            },
+          });
+
+          // 9. Persist completed or VOIDED over result idempotently AND detect conflicting rows.
+          // Using ON CONFLICT DO NOTHING + explicit equality check avoids silently ignoring
+          // a corrupted or mismatched existing over_results record (unlike blind skipDuplicates).
+          const overToSave = outcome.completedOver ?? outcome.voidedOver;
+          if (overToSave) {
+            const expectedDbBucket = toDbPredictionBucket(overToSave.actualBucket);
+            const inserted = await tx.$queryRaw<Array<{ id: string }>>`
+              INSERT INTO over_results (
+                innings_id, match_cycle_id, innings_number, over_number,
+                status, total_runs, actual_bucket, settled_at
+              )
+              VALUES (
+                ${ctx.inningsId}::uuid,
+                ${ctx.cycleId}::uuid,
+                ${overToSave.inningsNumber}::smallint,
+                ${overToSave.overNumber}::smallint,
+                ${overToSave.status}::"OverResultStatus",
+                ${overToSave.totalRuns},
+                ${overToSave.actualBucket}::"PredictionBucket",
+                ${now}
+              )
+              ON CONFLICT (innings_id, over_number) DO NOTHING
+              RETURNING id
+            `;
+
+            if (inserted.length === 0) {
+              const existing = await tx.overResult.findUniqueOrThrow({
+                where: {
+                  inningsId_overNumber: {
+                    inningsId: ctx.inningsId,
+                    overNumber: overToSave.overNumber,
+                  },
+                },
+              });
+              const diffs: string[] = [];
+              if (existing.matchCycleId !== ctx.cycleId) {
+                diffs.push(`matchCycleId db=${existing.matchCycleId} expected=${ctx.cycleId}`);
+              }
+              if (existing.inningsNumber !== overToSave.inningsNumber) {
+                diffs.push(
+                  `inningsNumber db=${existing.inningsNumber} expected=${overToSave.inningsNumber}`,
+                );
+              }
+              if (existing.status !== overToSave.status) {
+                diffs.push(`status db=${existing.status} expected=${overToSave.status}`);
+              }
+              if (existing.totalRuns !== overToSave.totalRuns) {
+                diffs.push(`totalRuns db=${existing.totalRuns} expected=${overToSave.totalRuns}`);
+              }
+              if (existing.actualBucket !== expectedDbBucket) {
+                diffs.push(
+                  `actualBucket db=${String(existing.actualBucket)} expected=${String(expectedDbBucket)}`,
+                );
+              }
+              if (diffs.length > 0) {
+                throw new OverResultConflictError(
+                  ctx.inningsId,
+                  overToSave.overNumber,
+                  diffs.join(', '),
+                );
+              }
+            }
+          }
+
+          let nextInningsCreated = false;
+          let nextCycleCreated = false;
+          let matchCompleted = false;
+          let matchResult: MatchResultOutcome | null = null;
+          let nextContext: ActiveMatchContext = {
+            ...ctx,
+            lastSeq: nextSeq,
+            inningsState: outcome.state,
+          };
+
+          // 10. Handle innings transition / match completion + immediate next cycle atomically.
+          if (outcome.inningsCompleted && ctx.inningsNumber === 1) {
+            const nextInningsState = prepareSecondInnings(
+              outcome.state,
+              outcome.state.bowlingTeam.players[0]!.id,
+              outcome.state.bowlingTeam.players[1]!.id,
+            );
+            const secondInningsRow = await tx.innings.create({
+              data: {
+                matchCycleId: ctx.cycleId,
+                inningsNumber: 2,
+                battingTeamId: nextInningsState.battingTeam.id,
+                bowlingTeamId: nextInningsState.bowlingTeam.id,
+                status: 'LIVE',
+                targetRuns: nextInningsState.targetRuns,
+                strikerId: nextInningsState.strikerId,
+                nonStrikerId: nextInningsState.nonStrikerId,
+                isFreeHit: false,
+              },
+            });
+            await tx.matchCycle.update({
+              where: { id: ctx.cycleId },
+              data: { currentInningsNumber: 2 },
+            });
+            nextInningsCreated = true;
+            nextContext = {
+              ...ctx,
+              lastSeq: nextSeq,
+              inningsId: secondInningsRow.id,
+              inningsNumber: 2,
+              firstInningsTotalRuns: outcome.state.totalRuns,
+              inningsState: nextInningsState,
+            };
+          } else if (outcome.inningsCompleted && ctx.inningsNumber === 2) {
+            // Build minimal completed firstInnings snapshot solely to compute official MatchResultOutcome.
+            const firstInningsStub = createInningsState({
+              inningsNumber: 1,
+              battingTeam: outcome.state.bowlingTeam,
+              bowlingTeam: outcome.state.battingTeam,
+              strikerId: outcome.state.bowlingTeam.players[0]!.id,
+              nonStrikerId: outcome.state.bowlingTeam.players[1]!.id,
+              config: outcome.state.config,
+            });
+            const completedFirst = {
+              ...firstInningsStub,
+              status: 'COMPLETED' as const,
+              totalRuns: ctx.firstInningsTotalRuns ?? 0,
+            };
+            matchResult = calculateMatchResult(completedFirst, outcome.state);
+            matchCompleted = true;
+
+            const winnerTeamId =
+              matchResult.status === 'WIN_BY_RUNS' || matchResult.status === 'WIN_BY_WICKETS'
+                ? matchResult.winnerTeamId
+                : null;
+            const summary =
+              matchResult.status === 'IN_PROGRESS' ? null : matchResult.summary;
+
+            await tx.matchCycle.update({
+              where: { id: ctx.cycleId },
+              data: {
+                status: 'COMPLETED',
+                winnerTeamId,
+                resultSummary: summary,
+                completedAt: now,
+              },
+            });
+
+            // Start the next internal cycle immediately under the permanent match ID (alternate batting first).
+            const nextCycleNumber = ctx.cycleNumber + 1;
+            const nextBattingFirst =
+              nextCycleNumber % 2 === 1 ? ctx.teamA : ctx.teamB;
+            const nextBowlingFirst =
+              nextBattingFirst.id === ctx.teamA.id ? ctx.teamB : ctx.teamA;
+
+            const newCycle = await tx.matchCycle.create({
+              data: {
+                matchId: this.matchId,
+                cycleNumber: nextCycleNumber,
+                status: 'LIVE',
+                currentInningsNumber: 1,
+                tossWinnerTeamId: nextBattingFirst.id,
+                battingFirstTeamId: nextBattingFirst.id,
+              },
+            });
+
+            const newInningsState = createInningsState({
+              inningsNumber: 1,
+              battingTeam: nextBattingFirst,
+              bowlingTeam: nextBowlingFirst,
+              strikerId: nextBattingFirst.players[0]!.id,
+              nonStrikerId: nextBattingFirst.players[1]!.id,
+              config: outcome.state.config,
+            });
+
+            const newInningsRow = await tx.innings.create({
+              data: {
+                matchCycleId: newCycle.id,
+                inningsNumber: 1,
+                battingTeamId: newInningsState.battingTeam.id,
+                bowlingTeamId: newInningsState.bowlingTeam.id,
+                status: 'LIVE',
+                strikerId: newInningsState.strikerId,
+                nonStrikerId: newInningsState.nonStrikerId,
+                isFreeHit: false,
+              },
+            });
+
+            await tx.match.update({
+              where: { id: this.matchId },
+              data: {
+                lastSeq: nextSeq,
+                currentCycleId: newCycle.id,
+              },
+            });
+
+            nextCycleCreated = true;
+            nextContext = {
+              ...ctx,
+              lastSeq: nextSeq,
+              cycleId: newCycle.id,
+              cycleNumber: nextCycleNumber,
+              inningsId: newInningsRow.id,
+              inningsNumber: 1,
+              firstInningsTotalRuns: null,
+              inningsState: newInningsState,
+            };
+          }
+
+          if (!nextCycleCreated) {
+            await tx.match.update({
+              where: { id: this.matchId },
+              data: { lastSeq: nextSeq },
+            });
+          }
+
+          const event: CommittedDeliveryEvent = {
+            type: 'ball',
+            matchId: this.matchId,
+            seq: safeSeq,
+            cycleNumber: ctx.cycleNumber,
+            inningsNumber: ctx.inningsNumber,
+            delivery: outcome.delivery,
+            completedOver: outcome.completedOver,
+            voidedOver: outcome.voidedOver,
+            inningsCompleted: outcome.inningsCompleted,
+            matchCompleted,
+            matchResult,
+            battingTeamCode: outcome.state.battingTeam.code,
+            bowlingTeamCode: outcome.state.bowlingTeam.code,
+            targetRuns: outcome.state.targetRuns,
+            maxOvers: ctx.maxOvers,
+            createdAt: now.toISOString(),
+            commentary: null,
+          };
+
+          return { event, nextContext, nextInningsCreated, nextCycleCreated };
+        },
+        { maxWait: DEFAULT_TX_MAX_WAIT_MS, timeout: DEFAULT_TX_TIMEOUT_MS },
+      );
+    } catch (err) {
+      // Clear cached state after any failure/ambiguous commit so next tick reloads from DB.
+      this.cachedContext = null;
+      throw err;
+    }
+
+    // Update in-memory cache ONLY after PostgreSQL commit succeeded.
+    this.cachedContext = txResult.nextContext;
+    const txDurationMs = Number((performance.now() - txStart).toFixed(2));
+
+    // Notify post-commit subscribers asynchronously & non-blockingly so slow, throwing, or
+    // rejecting subscribers can never roll back a commit, stall the next tick, or trigger
+    // unhandled promise rejections. (Phase 5 WS hub backs this with DB reconciliation.)
+    const snapshot = [...this.listeners];
+    for (const listener of snapshot) {
+      void Promise.resolve()
+        .then(() => listener(txResult.event))
+        .catch((listenerErr: unknown) => {
+          console.error(
+            '[simulator] Post-commit listener failed:',
+            listenerErr instanceof Error ? listenerErr.message : 'Unknown error',
+          );
+        });
+    }
+
+    return {
+      event: txResult.event,
+      nextCycleCreated: txResult.nextCycleCreated,
+      nextInningsCreated: txResult.nextInningsCreated,
+      txDurationMs,
+    };
+  }
+}

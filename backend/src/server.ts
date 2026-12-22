@@ -3,17 +3,49 @@ import { createApp } from './app.js';
 import { parseEnv } from './config/env.js';
 import { createDatabase } from './db/prisma.js';
 import { createAuthRateLimiter } from './middleware/auth-rate-limit.js';
+import {
+  DEMO_MATCH_ID,
+  ensureMatchInitialized,
+  SimulatorScheduler,
+  SimulatorService,
+} from './modules/simulator/index.js';
 
 async function main() {
   const env = parseEnv(process.env);
   const db = createDatabase(env.databaseUrl);
+  await db.checkConnectivity();
+
+  // Idempotently seed teams/players and permanent "demo" match before serving traffic.
+  const initResult = await ensureMatchInitialized(db.prisma, DEMO_MATCH_ID);
+  console.log(
+    `[server] Demo match ready (id=${initResult.matchId}, createdInitialCycle=${initResult.createdInitialCycle})`,
+  );
+
+  const demoSimulatorService = new SimulatorService(db.prisma, DEMO_MATCH_ID);
+  await demoSimulatorService.recover();
+
+  const scheduler = env.simulatorEnabled
+    ? new SimulatorScheduler(db.prisma, demoSimulatorService, {
+        matchId: DEMO_MATCH_ID,
+        intervalMs: env.simulatorIntervalMs,
+        leaseDurationMs: env.simulatorLeaseDurationMs,
+        leaseRenewIntervalMs: env.simulatorLeaseRenewIntervalMs,
+      })
+    : null;
+
   const rateLimiter = createAuthRateLimiter({
     windowMs: env.authRateLimitWindowMs,
     maxIpRequests: env.authRateLimitMaxIp,
     maxLoginAccountRequests: env.authRateLimitMaxLoginAccount,
     maxConcurrentAuthOps: env.authMaxConcurrentBcrypt,
   });
-  const app = createApp({ prisma: db.prisma, env, rateLimiter });
+
+  const app = createApp({
+    prisma: db.prisma,
+    env,
+    rateLimiter,
+    demoSimulatorService,
+  });
   const server = createServer(app);
 
   let isShuttingDown = false;
@@ -29,7 +61,12 @@ async function main() {
     }, 10_000);
     forceExitTimer.unref();
 
+    // Stop scheduling new deliveries & wait for in-flight tx + release lease first.
+    if (scheduler) {
+      await scheduler.stop();
+    }
     rateLimiter.close();
+
     server.close(async (closeErr) => {
       if (closeErr) {
         console.error('[server] Error closing HTTP server:', closeErr.message);
@@ -55,6 +92,11 @@ async function main() {
     console.log(
       `[server] Krikbuzz Live backend listening on http://127.0.0.1:${env.port} (${env.nodeEnv})`,
     );
+    if (scheduler) {
+      scheduler.start();
+    } else {
+      console.log('[server] Background simulator disabled via SIMULATOR_ENABLED=false');
+    }
   });
 }
 
