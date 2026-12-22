@@ -2,8 +2,8 @@
 
 A mobile-first, real-time cricket match centre with live ball-by-ball updates, fan predictions, moderation-backed chat, and grounded AI commentary (India AI Open Round 2 — Full Stack Developer: Build).
 
-> **Current Status:** Phase 4 complete (PostgreSQL core schema + lossless Phase 4 migration, JWT + bcrypt authentication & RBAC, pure TypeScript MCC-aligned T20 scoring engine, always-live `demo` simulator with PostgreSQL lease + fencing epoch, restart recovery, and official match/ball/admin-simulate REST APIs).
-> Realtime WebSockets (`ws`), predictions & leaderboard, fan chat moderation, and AI commentary / Ask the Match are planned for Phases 5–8.
+> **Current Status:** Phase 5 complete (native `ws` WebSocket hub on `/ws?matchId=<id>&since=<seq>`, ordered publication coordinator, 1s PostgreSQL reconciliation, race-free `REPLAYING → LIVE` handoff, ping/pong heartbeats, slow-client isolation, and minimal live scoreboard at `/matches/demo`).
+> Predictions & leaderboard, fan chat moderation, AI commentary / Ask the Match, and full frontend redesign are planned for Phases 6–9.
 > The permanent `demo` match (T20, India vs Australia) is explicitly marked `isSimulated: true` and uses fictional/simulated data, not real international cricket scores.
 
 ---
@@ -11,7 +11,7 @@ A mobile-first, real-time cricket match centre with live ball-by-ball updates, f
 ## Technology Stack
 
 - **Frontend:** React 19, Vite, TypeScript (strict), Tailwind CSS v4, React Router DOM
-- **Backend:** Node.js 22+, Express 5, TypeScript (strict), `bcrypt`, `jsonwebtoken`
+- **Backend:** Node.js 22+, Express 5, TypeScript (strict), `ws` (`^8.23.4`), `bcrypt`, `jsonwebtoken`
 - **Database:** PostgreSQL 16 (Docker Compose), Prisma ORM 7 (`@prisma/adapter-pg` + `pg`)
 - **Testing:** Vitest, native `fetch`
 - **Tooling:** npm workspaces (single lockfile), ESLint
@@ -68,6 +68,7 @@ Key authentication environment variables:
 - `TRUST_PROXY` (`false` locally so forged `X-Forwarded-For` headers are ignored; set `1` behind a single Nginx proxy in production)
 - `AUTH_RATE_LIMIT_WINDOW_MS` (`60000`), `AUTH_RATE_LIMIT_MAX_IP` (`20`), `AUTH_RATE_LIMIT_MAX_LOGIN_ACCOUNT` (`10`), `AUTH_MAX_CONCURRENT_BCRYPT` (`8`)
 - `SIMULATOR_ENABLED` (`true`), `SIMULATOR_INTERVAL_MS` (`2000`, clamped `100..2500` so normal jitter stays below the official `3000ms` cadence), `SIMULATOR_LEASE_DURATION_MS` (`10000`), `SIMULATOR_LEASE_RENEW_INTERVAL_MS` (`3000`, must be `< duration / 2`)
+- `WS_HEARTBEAT_INTERVAL_MS` (`30000`), `WS_RECONCILE_INTERVAL_MS` (`1000`), `WS_MAX_CONNECTIONS` (`500`), `WS_MAX_CONCURRENT_UPGRADES` (`100`), `WS_MAX_PAYLOAD_BYTES` (`16384`), `WS_MAX_BUFFERED_BYTES` (`1048576`), `WS_REPLAY_BATCH_SIZE` (`500`), `WS_MAX_REPLAY_BUFFER_EVENTS` (`500`), `WS_MAX_CONCURRENT_REPLAYS` (`20`), `WS_ALLOWED_ORIGINS` (`http://localhost:5173,http://127.0.0.1:5173`)
 - `TEST_DATABASE_URL` (separate local database ending in `_test`, e.g., `krikbuzz_test`)
 
 ### 5. Create the test database, apply migrations & generate Prisma client
@@ -120,6 +121,8 @@ The frontend calls relative `/api/health`; Vite proxies `/api` requests to `http
 | `GET /api/matches` | Lists matches incl. permanent `demo` match summary (`isSimulated: true`) |
 | `GET /api/matches/:id/balls?since=<seq>` | Returns every delivery with `seq > since` in ascending order (`RepeatableRead` snapshot) |
 | `POST /api/matches/:id/simulate` | Admin-only (`401` missing auth, `403` `FAN`, `200` `ADMIN`) manual delivery step |
+| `WS /ws?matchId=demo&since=<seq>` | Native WebSocket stream (live-only when `since` omitted; ordered replay when supplied) |
+| `npx tsx backend/scripts/ws-load-test.ts` | Official 50-client native `ws` load test (measures actual client receipt latency) |
 | `npm run test` | Runs all backend (unit + `krikbuzz_test` integration) & frontend Vitest tests |
 | `npm run build` | Compiles backend (`backend/dist/`) and bundles frontend (`frontend/dist/`) |
 | `npm run prisma:validate` | Validates Prisma schema configuration |

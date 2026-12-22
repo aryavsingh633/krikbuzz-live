@@ -188,7 +188,9 @@ krikbuzz-live/
 | `scoring/` | Pure TypeScript types/utilities only | Express, `ws`, Prisma, `fetch`, `process.env`, timers |
 | `matches/`, `auth/`, `predictions/`, `chat/` | `prisma`, `scoring`, `realtime` (interface), `ai` (interface) | Raw `ws` socket objects |
 | `simulator/` | `prisma`, `scoring`, `realtime` (interface), `ai` (enqueue only — never calls OpenRouter!) | Direct OpenRouter HTTP calls |
-| `realtime/` | `ws`, `prisma` (replay read-only) | Calling `scoring` or mutating match state |
+| `realtime/` (`modules/websocket/`) | `ws`, `matches` (read-only SQL helpers) | Calling `scoring` or mutating match state |
+
+> **Phase 5 WebSocket module (`backend/src/modules/websocket/`):** Shares the Express `http.Server` on `/ws?matchId=<id>&since=<seq>` (`noServer: true`, `perMessageDeflate: false`, `maxPayload: 16KB`). Combines `MatchPublicationCoordinator` (`O(1)` coalesced queue + 1s PostgreSQL reconciliation), `ReplaySemaphore` (bounded concurrent DB replays & waiter pruning), `WebSocketHub` (rooms, `30s` ping/pong heartbeats, `1 MiB` slow-client isolation, empty unattached coordinator pruning), and `websocket.server.ts` (strict upgrade validation + `5s` DB timeout).
 | `ai/` | `prisma`, `scoring` (types), native `fetch` | Executing arbitrary LLM-generated SQL |
 
 > **Why this matters:** Separating pure cricket logic (`scoring/`) from I/O lets Vitest verify every edge case in milliseconds, and keeping the simulator decoupled from OpenRouter guarantees an AI outage can **never** stall the 2-second live feed.

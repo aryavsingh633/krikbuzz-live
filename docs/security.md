@@ -36,7 +36,7 @@
 ## 3. Transport, CORS & WebSocket Origin Controls
 
 - **CORS:** explicit allowlist via `CORS_ORIGINS` (e.g., `https://your-domain.example` in prod, `http://localhost:5173` in dev). Never use `origin: '*'` with credentials.
-- **WebSocket origin check:** during `server.on('upgrade')`, validate the `Origin` header when present against `ALLOWED_WS_ORIGINS` (note: allow missing `Origin` header for non-browser CLI/evaluator WS clients while rejecting mismatched browser origins to prevent Cross-Site WebSocket Hijacking!).
+- **WebSocket origin check (Phase 5 implemented):** during `server.on('upgrade')`, missing `Origin` headers are allowed for native CLI/evaluator WS clients, while present `Origin` headers must match `WS_ALLOWED_ORIGINS` or the request's exact `Host` header (preventing Cross-Site WebSocket Hijacking without trusting arbitrary `X-Forwarded-Host` headers). Duplicate query parameters, oversized URLs (`> 2048` chars), and inbound client messages (`1003` close / `1009` on `> 16KB`) are rejected safely.
 - **Payload size caps:**
   - Express JSON body limit: `64kb`.
   - WebSocket `maxPayload`: `16kb` (clients don't send large frames).

@@ -9,6 +9,12 @@ import {
   SimulatorScheduler,
   SimulatorService,
 } from './modules/simulator/index.js';
+import {
+  attachWebSocketServer,
+  createPrismaWsDataAccess,
+  WebSocketHub,
+  type WsConfig,
+} from './modules/websocket/index.js';
 
 async function main() {
   const env = parseEnv(process.env);
@@ -48,6 +54,27 @@ async function main() {
   });
   const server = createServer(app);
 
+  // Attach native WebSocket server to the same HTTP server (single public origin/port).
+  const wsConfig: WsConfig = {
+    heartbeatIntervalMs: env.wsHeartbeatIntervalMs,
+    reconcileIntervalMs: env.wsReconcileIntervalMs,
+    maxConnections: env.wsMaxConnections,
+    maxConcurrentUpgrades: env.wsMaxConcurrentUpgrades,
+    maxPayloadBytes: env.wsMaxPayloadBytes,
+    maxBufferedBytes: env.wsMaxBufferedBytes,
+    replayBatchSize: env.wsReplayBatchSize,
+    maxReplayBufferEvents: env.wsMaxReplayBufferEvents,
+    maxConcurrentReplays: env.wsMaxConcurrentReplays,
+    allowedOrigins: env.wsAllowedOrigins,
+    shutdownCloseTimeoutMs: 2_000,
+    maxUrlLength: 2_048,
+  };
+  const wsDataAccess = createPrismaWsDataAccess(db.prisma);
+  const wsHub = new WebSocketHub(wsDataAccess, wsConfig);
+  await wsHub.attachSimulator(DEMO_MATCH_ID, demoSimulatorService);
+  wsHub.start();
+  const wsServer = attachWebSocketServer(server, wsHub, wsDataAccess, wsConfig);
+
   let isShuttingDown = false;
 
   const shutdown = async (signal: string) => {
@@ -61,10 +88,12 @@ async function main() {
     }, 10_000);
     forceExitTimer.unref();
 
-    // Stop scheduling new deliveries & wait for in-flight tx + release lease first.
+    // Ordered shutdown: stop new simulator ticks -> stop WS upgrades/timers/sockets ->
+    // close rate limiter & HTTP server -> disconnect PostgreSQL.
     if (scheduler) {
       await scheduler.stop();
     }
+    await wsServer.close();
     rateLimiter.close();
 
     server.close(async (closeErr) => {

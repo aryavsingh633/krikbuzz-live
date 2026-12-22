@@ -17,6 +17,11 @@ export default defineConfig(({ mode }) => {
           target: proxyTarget,
           changeOrigin: true,
         },
+        '/ws': {
+          target: proxyTarget,
+          ws: true,
+          changeOrigin: true,
+        },
       },
     },
   };

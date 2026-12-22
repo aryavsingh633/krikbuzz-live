@@ -11,7 +11,7 @@
 - Uses native Node `ws` library attached to the same `http.Server` as Express via `new WebSocketServer({ noServer: true })` and `server.on('upgrade', ...)`.
 - Why `noServer: true`? Lets us validate path (`/ws`), `Origin` header, `matchId` existence, and integer `since` parameter **before** upgrading the TCP socket (rejecting bad upgrades cleanly with HTTP `400`/`403`/`404`).
 
-> **Phase 4 hook status:** `SimulatorService.onDeliveryCommitted(listener)` already emits `CommittedDeliveryEvent` strictly **after** PostgreSQL commits (errors in listeners are caught and never roll back the delivery). Phase 5 will attach the native `ws` hub to this boundary.
+> **Phase 5 implemented & audited (`backend/src/modules/websocket/`):** `WebSocketHub` attaches to `SimulatorService.onDeliveryCommitted()` for immediate low-latency push and pairs it with a per-match `MatchPublicationCoordinator` (`O(1)` coalesced `pendingTargetSeq` + 1s PostgreSQL reconciliation — note: 1s reconciliation is a *recovery* mechanism, not a hard 1s guarantee) so out-of-order async callbacks never overtake a missing delivery. `ReplaySemaphore` caps concurrent DB replays and prunes cancelled waiters, `perMessageDeflate` is disabled, inbound frames are rejected (`1003`/`1009`), and frontend `useMatchStream` pairs `GET /api/matches` snapshot `lastSeq` with `since=<lastSeq>` WS reconnect (plus future-cursor resync if `connected.latestSeq < lastAppliedSeq` and monotonic snapshot merging). *(Measured benchmark covers 50 concurrent native clients; higher fan-out estimates remain unmeasured planning guidance until Phase 10/12.)*
 
 ### Event Schemas (JSON envelopes with `type`)
 

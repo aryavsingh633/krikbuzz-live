@@ -58,9 +58,9 @@ export function HomePage() {
         <header className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="inline-flex items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-300">
-              <span>Phase 2</span>
+              <span>Phase 5</span>
               <span aria-hidden="true">·</span>
-              <span>Database & Auth Ready</span>
+              <span>Live WebSocket Stream Ready</span>
             </div>
 
             <nav aria-label="Account" className="flex items-center gap-2 text-sm">
@@ -108,6 +108,16 @@ export function HomePage() {
             updates, fan predictions, moderation-backed chat, and grounded AI
             commentary.
           </p>
+
+          <div>
+            <Link
+              to="/matches/demo"
+              className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
+            >
+              <span>Open Live Match Centre (Simulated)</span>
+              <span aria-hidden="true">→</span>
+            </Link>
+          </div>
         </header>
 
         <section

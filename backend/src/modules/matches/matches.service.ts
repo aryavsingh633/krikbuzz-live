@@ -108,7 +108,7 @@ function mapBallSqlRow(row: BallSqlRow): BallQueryRow {
   };
 }
 
-async function fetchBallBatch(
+export async function fetchBallBatch(
   prisma: PrismaClient,
   matchId: string,
   gtSeq: bigint,

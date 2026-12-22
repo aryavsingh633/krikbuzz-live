@@ -273,7 +273,10 @@
 - **Errors:** `400` invalid action, `401`, `403`, `404`.
 
 ### 1.11 WebSocket Endpoint
-- **`GET /ws?matchId=<id>&since=<seq>`** (HTTP `101 Switching Protocols` Upgrade)
+- **`GET /ws?matchId=<id>&since=<seq>`** (HTTP `101 Switching Protocols` Upgrade, native `ws`, `perMessageDeflate: false`, `maxPayload: 16KB`)
+- **Validation & error codes (rejected before upgrade):** `400` malformed URL, missing/invalid `matchId`, duplicate/unexpected query params, or invalid/unsafe `since`; `403` disallowed browser `Origin` (missing `Origin` allowed for native evaluator clients; exact same-origin `Host` allowed); `404` wrong path or unknown match; `429` concurrent upgrade limit; `503` connection limit or shutting down.
+- **Modes:** `since` omitted → live-only (`connected` with `replayFrom: null`); `since=<int>` → ordered replay of `(since, last_seq]` in 500-row batches + race-free handoff to live. If `since > last_seq`, server clamps cursor back to `last_seq` so future deliveries are never skipped.
+- **Read-only feed:** unexpected inbound client messages close the socket (`1003`); oversized frames close with `1009`.
 - Full event schemas and replay mechanics documented in [`realtime-design.md`](./realtime-design.md).
 
 ---

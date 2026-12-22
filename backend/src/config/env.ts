@@ -18,6 +18,16 @@ export interface AppEnv {
   simulatorIntervalMs: number;
   simulatorLeaseDurationMs: number;
   simulatorLeaseRenewIntervalMs: number;
+  wsHeartbeatIntervalMs: number;
+  wsReconcileIntervalMs: number;
+  wsMaxConnections: number;
+  wsMaxConcurrentUpgrades: number;
+  wsMaxPayloadBytes: number;
+  wsMaxBufferedBytes: number;
+  wsReplayBatchSize: number;
+  wsMaxReplayBufferEvents: number;
+  wsMaxConcurrentReplays: number;
+  wsAllowedOrigins: string[];
 }
 
 const VALID_NODE_ENVS: ReadonlySet<string> = new Set([
@@ -185,6 +195,99 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     );
   }
 
+  const wsHeartbeatIntervalMs = parsePositiveInt(
+    raw.WS_HEARTBEAT_INTERVAL_MS,
+    30_000,
+    'WS_HEARTBEAT_INTERVAL_MS',
+    1_000,
+    120_000,
+    errors,
+  );
+  const wsReconcileIntervalMs = parsePositiveInt(
+    raw.WS_RECONCILE_INTERVAL_MS,
+    1_000,
+    'WS_RECONCILE_INTERVAL_MS',
+    200,
+    30_000,
+    errors,
+  );
+  const wsMaxConnections = parsePositiveInt(
+    raw.WS_MAX_CONNECTIONS,
+    500,
+    'WS_MAX_CONNECTIONS',
+    50,
+    10_000,
+    errors,
+  );
+  const wsMaxConcurrentUpgrades = parsePositiveInt(
+    raw.WS_MAX_CONCURRENT_UPGRADES,
+    100,
+    'WS_MAX_CONCURRENT_UPGRADES',
+    10,
+    1_000,
+    errors,
+  );
+  const wsMaxPayloadBytes = parsePositiveInt(
+    raw.WS_MAX_PAYLOAD_BYTES,
+    16_384,
+    'WS_MAX_PAYLOAD_BYTES',
+    1_024,
+    1_048_576,
+    errors,
+  );
+  const wsMaxBufferedBytes = parsePositiveInt(
+    raw.WS_MAX_BUFFERED_BYTES,
+    1_048_576,
+    'WS_MAX_BUFFERED_BYTES',
+    16_384,
+    16_777_216,
+    errors,
+  );
+  const wsReplayBatchSize = parsePositiveInt(
+    raw.WS_REPLAY_BATCH_SIZE,
+    500,
+    'WS_REPLAY_BATCH_SIZE',
+    10,
+    2_000,
+    errors,
+  );
+  const wsMaxReplayBufferEvents = parsePositiveInt(
+    raw.WS_MAX_REPLAY_BUFFER_EVENTS,
+    500,
+    'WS_MAX_REPLAY_BUFFER_EVENTS',
+    10,
+    5_000,
+    errors,
+  );
+  const wsMaxConcurrentReplays = parsePositiveInt(
+    raw.WS_MAX_CONCURRENT_REPLAYS,
+    20,
+    'WS_MAX_CONCURRENT_REPLAYS',
+    1,
+    200,
+    errors,
+  );
+
+  const rawOrigins = (raw.WS_ALLOWED_ORIGINS ?? '').trim();
+  const wsAllowedOrigins = rawOrigins
+    ? rawOrigins
+        .split(',')
+        .map((o) => o.trim())
+        .filter(Boolean)
+    : rawNodeEnv === 'production'
+      ? []
+      : ['http://localhost:5173', 'http://127.0.0.1:5173'];
+  for (const origin of wsAllowedOrigins) {
+    try {
+      const parsed = new URL(origin);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        errors.push(`WS_ALLOWED_ORIGINS entry must use http:// or https:// (received "${origin}")`);
+      }
+    } catch {
+      errors.push(`WS_ALLOWED_ORIGINS contains invalid URL "${origin}"`);
+    }
+  }
+
   if (errors.length > 0) {
     throw new Error(`Invalid environment configuration:\n- ${errors.join('\n- ')}`);
   }
@@ -207,5 +310,15 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     simulatorIntervalMs,
     simulatorLeaseDurationMs,
     simulatorLeaseRenewIntervalMs,
+    wsHeartbeatIntervalMs,
+    wsReconcileIntervalMs,
+    wsMaxConnections,
+    wsMaxConcurrentUpgrades,
+    wsMaxPayloadBytes,
+    wsMaxBufferedBytes,
+    wsReplayBatchSize,
+    wsMaxReplayBufferEvents,
+    wsMaxConcurrentReplays,
+    wsAllowedOrigins,
   };
 }
