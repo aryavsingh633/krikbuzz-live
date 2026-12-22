@@ -51,6 +51,7 @@ export function LiveMatchPage() {
     recentBalls,
     lastAppliedSeq,
     leaderboardVersion,
+    predictionRefreshVersion,
     errorMessage,
     retry,
   } = useMatchStream({ matchId });
@@ -171,12 +172,7 @@ export function LiveMatchPage() {
             <PredictionPanel
               matchId={match.id}
               cycleNumber={match.cycleNumber}
-              refreshTrigger={
-                leaderboardVersion * 1000 +
-                (recentBalls[0]?.innings ?? 0) * 100 +
-                (recentBalls[0]?.over ?? 0) * 2 +
-                ((recentBalls[0]?.deliveryIndexInOver ?? 0) >= 1 ? 1 : 0)
-              }
+              refreshVersion={predictionRefreshVersion}
             />
 
             <LeaderboardPanel

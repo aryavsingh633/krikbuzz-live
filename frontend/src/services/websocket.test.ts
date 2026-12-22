@@ -3,9 +3,12 @@ import {
   applyIncomingBall,
   buildMatchWebSocketUrl,
   computeReconnectDelayMs,
+  computeSnapshotRetryPlan,
+  createCoalescedLoader,
   isFutureCursor,
   mergeRefreshedMatchSnapshot,
   parseServerStreamEvent,
+  shouldRefreshPredictionsForBall,
   type StreamReducerState,
 } from './websocket';
 import type { BallEvent, MatchSummary } from '../types/realtime';
@@ -184,5 +187,107 @@ describe('frontend websocket service helpers', () => {
     expect(merged.currentInnings?.runs).toBe(12);
     expect(merged.currentInnings?.target).toBe(185);
     expect(merged.currentInnings?.requiredRunRate).toBe(9.1);
+  });
+
+  it('triggers prediction refreshes on over starts (incl. WIDE/NO_BALL), over ends, innings & cycle changes without polling mid-over', () => {
+    let key: string | null = null;
+    const step = (ball: {
+      cycleNumber: number;
+      innings: number;
+      over: number;
+      deliveryIndexInOver: number;
+      isLegal: boolean;
+      ballInOver: number;
+    }) => {
+      const res = shouldRefreshPredictionsForBall(key, ball);
+      key = res.nextKey;
+      return res.shouldRefresh;
+    };
+
+    // Over 1 ball 1 -> REFRESH (locks Over 1, opens Over 2)
+    expect(step({ cycleNumber: 1, innings: 1, over: 1, deliveryIndexInOver: 1, isLegal: true, ballInOver: 1 })).toBe(true);
+    // Mid-over balls 2..5 (incl. mid-over wide) -> NO redundant refresh!
+    expect(step({ cycleNumber: 1, innings: 1, over: 1, deliveryIndexInOver: 2, isLegal: true, ballInOver: 2 })).toBe(false);
+    expect(step({ cycleNumber: 1, innings: 1, over: 1, deliveryIndexInOver: 3, isLegal: false, ballInOver: 2 })).toBe(false);
+    expect(step({ cycleNumber: 1, innings: 1, over: 1, deliveryIndexInOver: 4, isLegal: true, ballInOver: 3 })).toBe(false);
+    expect(step({ cycleNumber: 1, innings: 1, over: 1, deliveryIndexInOver: 5, isLegal: true, ballInOver: 4 })).toBe(false);
+    expect(step({ cycleNumber: 1, innings: 1, over: 1, deliveryIndexInOver: 6, isLegal: true, ballInOver: 5 })).toBe(false);
+    // Over 1 6th legal ball -> REFRESH (over settles)
+    expect(step({ cycleNumber: 1, innings: 1, over: 1, deliveryIndexInOver: 7, isLegal: true, ballInOver: 6 })).toBe(true);
+
+    // Over 2 starts with a WIDE (isLegal: false, ballInOver: 0!) -> REFRESH (locks Over 2, opens Over 3!)
+    expect(step({ cycleNumber: 1, innings: 1, over: 2, deliveryIndexInOver: 1, isLegal: false, ballInOver: 0 })).toBe(true);
+    // Next legal ball 1 of Over 2 -> NO redundant refresh
+    expect(step({ cycleNumber: 1, innings: 1, over: 2, deliveryIndexInOver: 2, isLegal: true, ballInOver: 1 })).toBe(false);
+
+    // Over 3 starts with a NO_BALL (isLegal: false, ballInOver: 0!) -> REFRESH (locks Over 3, opens Over 4!)
+    expect(step({ cycleNumber: 1, innings: 1, over: 3, deliveryIndexInOver: 1, isLegal: false, ballInOver: 0 })).toBe(true);
+
+    // Innings transition -> REFRESH
+    expect(step({ cycleNumber: 1, innings: 2, over: 1, deliveryIndexInOver: 1, isLegal: true, ballInOver: 1 })).toBe(true);
+
+    // Match cycle transition -> REFRESH
+    expect(step({ cycleNumber: 2, innings: 1, over: 1, deliveryIndexInOver: 1, isLegal: true, ballInOver: 1 })).toBe(true);
+  });
+
+  it('bounds snapshot retries with exponential backoff and coalesces concurrent fetches', async () => {
+    // Backoff schedule (no random jitter): 1s -> 2s -> 4s -> 8s -> 10s cap
+    expect(computeSnapshotRetryPlan(0, () => 0.5)).toBe(1_000);
+    expect(computeSnapshotRetryPlan(1, () => 0.5)).toBe(2_000);
+    expect(computeSnapshotRetryPlan(2, () => 0.5)).toBe(4_000);
+    expect(computeSnapshotRetryPlan(3, () => 0.5)).toBe(8_000);
+    expect(computeSnapshotRetryPlan(10, () => 1)).toBe(10_000);
+
+    // Over 10 seconds of backend outage, bounded backoff yields ONLY 4 retry attempts (vs 174 in 3s!).
+    let elapsed = 0;
+    let attempts = 0;
+    while (elapsed < 10_000) {
+      elapsed += computeSnapshotRetryPlan(attempts, () => 0.5);
+      attempts += 1;
+    }
+    expect(attempts).toBeLessThanOrEqual(5);
+
+    // Coalescing ensures concurrent refresh calls trigger exactly ONE network fetch.
+    let fetchCalls = 0;
+    const load = createCoalescedLoader(async () => {
+      fetchCalls += 1;
+      await new Promise((r) => setTimeout(r, 20));
+      return 'snapshot';
+    });
+    const results = await Promise.all([load(), load(), load()]);
+    expect(results).toStrictEqual(['snapshot', 'snapshot', 'snapshot']);
+    expect(fetchCalls).toBe(1);
+    // Subsequent call after completion runs a fresh fetch.
+    await load();
+    expect(fetchCalls).toBe(2);
+  });
+
+  it('invokes receiver-sensitive browser fetch safely without Illegal invocation', async () => {
+    // Reproduces Chrome WebIDL check: calling native window.fetch as `ref.current(...)`
+    // passes the ref object as `this` and throws "Illegal invocation".
+    const strictReceiver = {
+      fetch(this: unknown, input: RequestInfo | URL, _init?: RequestInit) {
+        if (this !== strictReceiver && this !== undefined) {
+          throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true, url: String(input), hasInit: Boolean(_init) })),
+        );
+      },
+    };
+
+    const refLike = { current: strictReceiver.fetch };
+    // Faulty pattern throws:
+    expect(() => refLike.current('/api/matches')).toThrow(/Illegal invocation/);
+
+    // Corrected local-variable / wrapper pattern succeeds:
+    const safeFetch: typeof fetch = (input, init) => strictReceiver.fetch(input, init);
+    const wrappedRef = { current: safeFetch };
+    const res = await wrappedRef.current('/api/matches');
+    expect(res.ok).toBe(true);
+
+    const runFetch = refLike.current;
+    const res2 = await runFetch('/api/matches');
+    expect(res2.ok).toBe(true);
   });
 });

@@ -3,10 +3,12 @@ import {
   applyIncomingBall,
   buildMatchWebSocketUrl,
   computeReconnectDelayMs,
+  computeSnapshotRetryPlan,
   DEFAULT_FEED_LIMIT,
   isFutureCursor,
   mergeRefreshedMatchSnapshot,
   parseServerStreamEvent,
+  shouldRefreshPredictionsForBall,
   type StreamReducerState,
 } from '../services/websocket';
 import type { BallEvent, ConnectionStatus, MatchSummary } from '../types/realtime';
@@ -33,9 +35,16 @@ export interface UseMatchStreamResult {
   recentBalls: BallEvent[];
   lastAppliedSeq: number;
   leaderboardVersion: number;
+  predictionRefreshVersion: number;
   errorMessage: string | null;
   retry: () => void;
 }
+
+// Module-scope default factories prevent fresh identities on every render from re-running
+// the WebSocket lifecycle useEffect, AND wrap globalThis.fetch so Chrome never throws
+// "Illegal invocation" from calling native fetch with a React ref object as `this`.
+const defaultSocketFactory = (url: string): SocketLike => new WebSocket(url);
+export const defaultFetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
 
 /**
  * Manages the full match streaming lifecycle:
@@ -50,23 +59,34 @@ export interface UseMatchStreamResult {
 export function useMatchStream({
   matchId,
   maxFeedSize = DEFAULT_FEED_LIMIT,
-  socketFactory = (url) => new WebSocket(url),
-  fetchFn = fetch,
+  socketFactory = defaultSocketFactory,
+  fetchFn = defaultFetch,
 }: UseMatchStreamOptions): UseMatchStreamResult {
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const [match, setMatch] = useState<MatchSummary | null>(null);
   const [recentBalls, setRecentBalls] = useState<BallEvent[]>([]);
   const [lastAppliedSeq, setLastAppliedSeq] = useState<number>(0);
   const [leaderboardVersion, setLeaderboardVersion] = useState<number>(0);
+  const [predictionRefreshVersion, setPredictionRefreshVersion] = useState<number>(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState<number>(0);
+
+  // Store injectable factories in refs so inline caller functions never tear down the socket.
+  const socketFactoryRef = useRef(socketFactory);
+  const fetchFnRef = useRef(fetchFn);
+  socketFactoryRef.current = socketFactory;
+  fetchFnRef.current = fetchFn;
 
   const disposedRef = useRef(false);
   const generationRef = useRef(0);
   const socketRef = useRef<SocketLike | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const stableTimerRef = useRef<number | null>(null);
+  const snapshotRetryTimerRef = useRef<number | null>(null);
+  const inFlightSnapshotRef = useRef<Promise<MatchSummary | null> | null>(null);
   const attemptRef = useRef(0);
+  const snapshotAttemptRef = useRef(0);
+  const predictionSyncKeyRef = useRef<string | null>(null);
   const streamStateRef = useRef<StreamReducerState>({
     lastAppliedSeq: 0,
     recentBalls: [],
@@ -84,6 +104,10 @@ export function useMatchStream({
     if (stableTimerRef.current !== null) {
       window.clearTimeout(stableTimerRef.current);
       stableTimerRef.current = null;
+    }
+    if (snapshotRetryTimerRef.current !== null) {
+      window.clearTimeout(snapshotRetryTimerRef.current);
+      snapshotRetryTimerRef.current = null;
     }
   }, []);
 
@@ -105,22 +129,36 @@ export function useMatchStream({
 
   const refreshSnapshot = useCallback(
     async (signal: AbortSignal): Promise<MatchSummary | null> => {
-      const res = await fetchFn('/api/matches', { signal, cache: 'no-store' });
-      if (!res.ok) {
-        throw new Error(`Failed to load match snapshot (HTTP ${res.status})`);
+      // Coalesce concurrent callers so only ONE GET /api/matches request is ever in flight.
+      if (inFlightSnapshotRef.current) {
+        return inFlightSnapshotRef.current;
       }
-      const data = (await res.json()) as { matches?: MatchSummary[] };
-      const found = data.matches?.find((m) => m.id === matchId) ?? null;
-      if (!found) {
-        throw new Error(`Match "${matchId}" was not found`);
-      }
-      return found;
+      const pending = (async () => {
+        // Call via local variable (never `fetchFnRef.current(...)`) so even an injected native
+        // `window.fetch` is never invoked with the React ref object as its `this` receiver.
+        const runFetch = fetchFnRef.current;
+        const res = await runFetch('/api/matches', { signal, cache: 'no-store' });
+        if (!res.ok) {
+          throw new Error(`Failed to load match snapshot (HTTP ${res.status})`);
+        }
+        const data = (await res.json()) as { matches?: MatchSummary[] };
+        const found = data.matches?.find((m) => m.id === matchId) ?? null;
+        if (!found) {
+          throw new Error(`Match "${matchId}" was not found`);
+        }
+        return found;
+      })().finally(() => {
+        inFlightSnapshotRef.current = null;
+      });
+      inFlightSnapshotRef.current = pending;
+      return pending;
     },
-    [fetchFn, matchId],
+    [matchId],
   );
 
   const retry = useCallback(() => {
     attemptRef.current = 0;
+    snapshotAttemptRef.current = 0;
     setErrorMessage(null);
     setReloadNonce((n) => n + 1);
   }, []);
@@ -163,7 +201,8 @@ export function useMatchStream({
       const wsUrl = buildMatchWebSocketUrl(matchId, since);
       let socket: SocketLike;
       try {
-        socket = socketFactory(wsUrl);
+        const createSocket = socketFactoryRef.current;
+        socket = createSocket(wsUrl);
       } catch (err) {
         setErrorMessage(err instanceof Error ? err.message : 'Unable to open WebSocket');
         scheduleReconnect();
@@ -226,8 +265,9 @@ export function useMatchStream({
 
           setStatus('live');
           setErrorMessage(null);
-          // Refresh authoritative leaderboard whenever connection establishes/reconnects.
+          // Refresh authoritative standings & prediction eligibility on connect/reconnect.
           setLeaderboardVersion((v) => v + 1);
+          setPredictionRefreshVersion((v) => v + 1);
           if (stableTimerRef.current === null) {
             stableTimerRef.current = window.setTimeout(() => {
               stableTimerRef.current = null;
@@ -263,6 +303,13 @@ export function useMatchStream({
         // (never refreshes on every ordinary mid-over delivery).
         if ((msg.isLegal && msg.ballInOver === 6) || prevCycle !== msg.cycleNumber) {
           setLeaderboardVersion((v) => v + 1);
+        }
+        // Trigger authoritative prediction eligibility refresh whenever a delivery starts a new
+        // over (including first-ball wides/no-balls), finishes an over, or switches innings/cycle.
+        const predCheck = shouldRefreshPredictionsForBall(predictionSyncKeyRef.current, msg);
+        predictionSyncKeyRef.current = predCheck.nextKey;
+        if (predCheck.shouldRefresh) {
+          setPredictionRefreshVersion((v) => v + 1);
         }
         setMatch((prev) => {
           if (!prev) return prev;
@@ -319,6 +366,7 @@ export function useMatchStream({
       };
     };
 
+    let loadInitialSnapshot: (() => Promise<void>) | null = null;
     const onOffline = () => {
       if (disposedRef.current) return;
       clearTimers();
@@ -328,21 +376,33 @@ export function useMatchStream({
     const onOnline = () => {
       if (disposedRef.current) return;
       attemptRef.current = 0;
-      if (connectFn) {
+      snapshotAttemptRef.current = 0;
+      if (streamStateRef.current.lastAppliedSeq > 0 && connectFn) {
         connectFn(streamStateRef.current.lastAppliedSeq, true);
+      } else if (loadInitialSnapshot) {
+        void loadInitialSnapshot();
       }
     };
     window.addEventListener('offline', onOffline);
     window.addEventListener('online', onOnline);
 
-    void (async () => {
-      setStatus('connecting');
+    loadInitialSnapshot = async () => {
+      if (disposedRef.current || abortController.signal.aborted) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setStatus('offline');
+        return;
+      }
+
+      setStatus(snapshotAttemptRef.current > 0 ? 'reconnecting' : 'connecting');
       setErrorMessage(null);
       try {
         const snapshot = await refreshSnapshot(abortController.signal);
-        if (disposedRef.current || !snapshot) return;
+        if (disposedRef.current || abortController.signal.aborted || !snapshot) return;
 
+        // Recovery succeeded: reset snapshot backoff counter cleanly.
+        snapshotAttemptRef.current = 0;
         setMatch(snapshot);
+        predictionSyncKeyRef.current = null;
         streamStateRef.current = {
           lastAppliedSeq: snapshot.lastSeq,
           recentBalls: [],
@@ -358,24 +418,45 @@ export function useMatchStream({
           setStatus('offline');
           return;
         }
-        connectFn(snapshot.lastSeq, false);
+        connectFn?.(snapshot.lastSeq, false);
       } catch (err) {
         if (disposedRef.current || abortController.signal.aborted) return;
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          setStatus('offline');
+          return;
+        }
+        const delayMs = computeSnapshotRetryPlan(snapshotAttemptRef.current);
+        snapshotAttemptRef.current += 1;
         setStatus('error');
-        setErrorMessage(err instanceof Error ? err.message : 'Unable to load match data');
+        setErrorMessage(
+          `${err instanceof Error ? err.message : 'Unable to load match data'} — retrying in ${Math.round(delayMs / 1000)}s`,
+        );
+        // Bounded exponential backoff prevents request storms while backend boots or restarts.
+        if (snapshotRetryTimerRef.current !== null) {
+          window.clearTimeout(snapshotRetryTimerRef.current);
+        }
+        snapshotRetryTimerRef.current = window.setTimeout(() => {
+          snapshotRetryTimerRef.current = null;
+          if (!disposedRef.current && loadInitialSnapshot) {
+            void loadInitialSnapshot();
+          }
+        }, delayMs);
       }
-    })();
+    };
+
+    void loadInitialSnapshot();
 
     return () => {
       disposedRef.current = true;
       generationRef.current += 1;
+      inFlightSnapshotRef.current = null;
       abortController.abort();
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('online', onOnline);
       clearTimers();
       closeActiveSocket();
     };
-  }, [matchId, maxFeedSize, reloadNonce, refreshSnapshot, socketFactory, clearTimers, closeActiveSocket]);
+  }, [matchId, maxFeedSize, reloadNonce, refreshSnapshot, clearTimers, closeActiveSocket]);
 
   return {
     status,
@@ -383,6 +464,7 @@ export function useMatchStream({
     recentBalls,
     lastAppliedSeq,
     leaderboardVersion,
+    predictionRefreshVersion,
     errorMessage,
     retry,
   };

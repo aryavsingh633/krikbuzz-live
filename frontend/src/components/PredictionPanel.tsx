@@ -15,16 +15,23 @@ import { useAuth } from '../context/AuthContext';
 export interface PredictionPanelProps {
   matchId: string;
   cycleNumber: number;
-  refreshTrigger: number;
+  refreshVersion: number;
+}
+
+function getEligibleKey(eligible: MyPredictionsResponse['eligible']): string | null {
+  return eligible ? `${eligible.cycleNumber}:${eligible.innings}:${eligible.over}` : null;
 }
 
 /**
  * Authenticated fan prediction panel:
  * - Reads authoritative eligibility & existing prediction from GET /api/matches/:id/predictions/me.
+ * - Automatically refreshes whenever `refreshVersion` bumps (over start incl. wide/no-ball,
+ *   over completion, innings/cycle transition, or WS reconnect) — no manual refresh or polling.
+ * - Clears previous window's confirmation banner when the eligible over advances.
  * - Submits optional `expectedCycleNumber` so stale tabs cannot predict into a newer cycle.
- * - Uses request generation guards to discard stale responses after cycle changes or unmount.
+ * - Uses request generation guards to discard stale responses after cycle/auth changes or unmount.
  */
-export function PredictionPanel({ matchId, cycleNumber, refreshTrigger }: PredictionPanelProps) {
+export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: PredictionPanelProps) {
   const { token, isAuthenticated } = useAuth();
   const [data, setData] = useState<MyPredictionsResponse | null>(null);
   const [selectedBucket, setSelectedBucket] = useState<PredictionBucket>('6-10');
@@ -37,6 +44,7 @@ export function PredictionPanel({ matchId, cycleNumber, refreshTrigger }: Predic
   const submitGenRef = useRef(0);
   const activeAuthRef = useRef<string | null>(token);
   const activeCycleRef = useRef<number>(cycleNumber);
+  const lastEligibleKeyRef = useRef<string | null>(null);
   activeAuthRef.current = isAuthenticated ? token : null;
   activeCycleRef.current = cycleNumber;
 
@@ -51,6 +59,15 @@ export function PredictionPanel({ matchId, cycleNumber, refreshTrigger }: Predic
     try {
       const result = await fetchMyPredictionsRequest(matchId, token, fetch, controller.signal);
       if (shouldAcceptRequest(reqId, reqIdRef.current)) {
+        const nextEligibleKey = getEligibleKey(result.eligible);
+        // When the eligible window advances (e.g. Over 2 -> Over 3), reset the prior window's
+        // confirmation banner & in-flight submit guard so the new window renders fresh & open.
+        if (lastEligibleKeyRef.current !== null && nextEligibleKey !== lastEligibleKeyRef.current) {
+          submitGenRef.current += 1;
+          setSubmitting(false);
+          setMessage((prev) => (prev?.kind === 'ok' ? null : prev));
+        }
+        lastEligibleKeyRef.current = nextEligibleKey;
         setData(result);
       }
     } catch (err) {
@@ -73,6 +90,7 @@ export function PredictionPanel({ matchId, cycleNumber, refreshTrigger }: Predic
       // Logout / auth change immediately invalidates any in-flight private requests & state.
       reqIdRef.current += 1;
       submitGenRef.current += 1;
+      lastEligibleKeyRef.current = null;
       abortRef.current?.abort();
       setData(null);
       setMessage(null);
@@ -83,7 +101,7 @@ export function PredictionPanel({ matchId, cycleNumber, refreshTrigger }: Predic
     return () => {
       abortRef.current?.abort();
     };
-  }, [isAuthenticated, token, cycleNumber, refreshTrigger, loadState]);
+  }, [isAuthenticated, token, cycleNumber, refreshVersion, loadState]);
 
   const handleSubmit = async () => {
     if (!token || !data?.eligible || submitting) return;
@@ -103,7 +121,8 @@ export function PredictionPanel({ matchId, cycleNumber, refreshTrigger }: Predic
       if (
         submitGenRef.current !== myGen ||
         activeAuthRef.current !== myToken ||
-        activeCycleRef.current !== target.cycleNumber
+        activeCycleRef.current !== target.cycleNumber ||
+        lastEligibleKeyRef.current !== getEligibleKey(target)
       ) {
         return;
       }

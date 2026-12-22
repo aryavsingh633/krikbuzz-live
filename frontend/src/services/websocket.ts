@@ -219,3 +219,78 @@ export function mergeRefreshedMatchSnapshot(
   }
   return fresh;
 }
+
+/**
+ * Computes a stable key representing the prediction-relevant window boundary of a canonical
+ * committed delivery (`cycleNumber`, `innings`, `over`, and whether it is the over-opening
+ * delivery or the 6th legal ball completing the over).
+ *
+ * Why NOT `legalBalls` or formatted `overs` alone?
+ * A wide or no-ball as the FIRST delivery of an over keeps `legalBalls` unchanged, yet it
+ * IMMEDIATELY locks the over and opens the next upcoming over under ADR-20. Because `ball.over`
+ * and `ball.deliveryIndexInOver === 1` DO advance on wides and no-balls, keying off those
+ * fields guarantees instant prediction-panel synchronization without polling on every ball.
+ */
+export function getPredictionSyncKey(ball: Pick<BallEvent, 'cycleNumber' | 'innings' | 'over' | 'deliveryIndexInOver' | 'isLegal' | 'ballInOver'>): string {
+  const phase =
+    ball.deliveryIndexInOver === 1
+      ? 'start'
+      : ball.isLegal && ball.ballInOver === 6
+        ? 'end'
+        : 'mid';
+  return `${ball.cycleNumber}:${ball.innings}:${ball.over}:${phase}`;
+}
+
+/**
+ * Returns true when an incoming delivery crosses a prediction eligibility or settlement
+ * boundary relative to the last processed key (over start incl. wide/no-ball, over completion,
+ * innings change, or cycle change). Avoids redundant GET /predictions/me calls mid-over.
+ */
+export function shouldRefreshPredictionsForBall(
+  prevKey: string | null,
+  ball: Pick<BallEvent, 'cycleNumber' | 'innings' | 'over' | 'deliveryIndexInOver' | 'isLegal' | 'ballInOver'>,
+): { shouldRefresh: boolean; nextKey: string } {
+  const nextKey = getPredictionSyncKey(ball);
+  if (prevKey === null) {
+    return { shouldRefresh: true, nextKey };
+  }
+  if (nextKey === prevKey) {
+    return { shouldRefresh: false, nextKey };
+  }
+  const [prevCycle, prevInn, prevOver] = prevKey.split(':');
+  const contextChanged =
+    prevCycle !== String(ball.cycleNumber) ||
+    prevInn !== String(ball.innings) ||
+    prevOver !== String(ball.over);
+  const boundaryHit =
+    ball.deliveryIndexInOver === 1 || (ball.isLegal && ball.ballInOver === 6);
+  return { shouldRefresh: contextChanged || boundaryHit, nextKey };
+}
+
+/**
+ * Computes bounded retry counts and exponential backoff delays for failed HTTP snapshot
+ * fetches (e.g. backend still booting on cold start or temporarily restarting).
+ * Keeps retries sparse (~3-5 requests over 10s instead of tight loops!).
+ */
+export function computeSnapshotRetryPlan(
+  attempt: number,
+  random: () => number = Math.random,
+): number {
+  // Start slightly calmer than WS reconnect (1s -> 2s -> 4s -> 8s -> max 10s with +/-20% jitter).
+  return computeReconnectDelayMs(attempt, random, 1_000, 10_000);
+}
+
+/**
+ * Coalesces concurrent HTTP snapshot fetches into a single in-flight promise so duplicate
+ * triggers (e.g. transition refresh + future-cursor resync) never storm `/api/matches`.
+ */
+export function createCoalescedLoader<T>(loader: () => Promise<T>): () => Promise<T> {
+  let inFlight: Promise<T> | null = null;
+  return () => {
+    if (inFlight) return inFlight;
+    inFlight = loader().finally(() => {
+      inFlight = null;
+    });
+    return inFlight;
+  };
+}

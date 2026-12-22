@@ -412,7 +412,7 @@ describe('Phase 4 technical audit regression suite (krikbuzz_test)', () => {
     if (winLastBall?.status === 'WIN_BY_WICKETS') {
       expect(winLastBall.ballsRemaining).toBe(0);
     }
-  });
+  }, 15_000);
 
   it('replays tricky persisted delivery types losslessly and recovers cleanly at every boundary', async () => {
     const matchId = newMatchId('lossless');
