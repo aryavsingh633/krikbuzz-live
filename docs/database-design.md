@@ -39,6 +39,13 @@ erDiagram
 
 ---
 
+### Optional Future Proposal (Requires Approval — Not Migrated): `ai_usage_events`
+Current single-instance quota accounting resets in memory on backend restart (startup approximates completed commentary batches from `ai_commentary` rows, which omits moderation, Ask the Match, and failed provider calls). For exact durable cross-restart quota tracking without Redis, a future approved migration may add:
+- `ai_usage_events(id UUID PK, provider VARCHAR(20), feature VARCHAR(20), model VARCHAR(100), status_code SMALLINT NULL, total_tokens INT NOT NULL DEFAULT 0, succeeded BOOLEAN NOT NULL, created_at TIMESTAMPTZ(6) NOT NULL DEFAULT now())`
+- Index: `(provider, created_at DESC)` (prune rows older than 7 days via periodic maintenance).
+
+---
+
 ## 3. Table Specifications
 
 ### 3.1 `users`

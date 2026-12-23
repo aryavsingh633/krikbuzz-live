@@ -35,6 +35,7 @@ export interface AiCompletionResult {
   content: string;
   model: string;
   provider: AiProviderName;
+  totalTokens?: number;
 }
 
 export interface AiClient {
@@ -324,12 +325,14 @@ export function createOpenAiCompatibleClient(
 
         responseStatus = response.status;
         if (responseStatus === 429) {
+          const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
           void response.body?.cancel().catch(() => undefined);
           throw new AiProviderError('AI_RATE_LIMITED', `${provider} rate limit exceeded`, {
             retryable: true,
             statusCode: 429,
             provider,
             safeDetail: 'PROVIDER_RATE_LIMITED',
+            retryAfterMs,
           });
         }
         if (responseStatus === 401 || responseStatus === 403) {
@@ -436,7 +439,33 @@ export function createOpenAiCompatibleClient(
           ? payload.model.trim()
           : model;
 
-      return { content, model: resolvedModel, provider };
+      let totalTokens: number | undefined;
+      if (isPlainObject(payload.usage) && typeof payload.usage.total_tokens === 'number') {
+        const rawTotal = payload.usage.total_tokens;
+        if (Number.isFinite(rawTotal) && rawTotal >= 0) {
+          totalTokens = Math.round(rawTotal);
+        }
+      }
+
+      return { content, model: resolvedModel, provider, totalTokens };
     },
   };
+}
+
+function parseRetryAfterMs(headerValue: string | null): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.round(seconds * 1000);
+    }
+    return null;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    const delta = dateMs - Date.now();
+    return delta > 0 ? delta : null;
+  }
+  return null;
 }

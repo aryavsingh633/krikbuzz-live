@@ -21,6 +21,7 @@ export class AiProviderError extends Error {
   readonly statusCode: number | null;
   readonly provider: AiProviderName | null;
   readonly safeDetail: string | null;
+  readonly retryAfterMs: number | null;
 
   constructor(
     code: AiErrorCode,
@@ -30,6 +31,7 @@ export class AiProviderError extends Error {
       statusCode?: number | null;
       provider?: AiProviderName | null;
       safeDetail?: string | null;
+      retryAfterMs?: number | null;
     },
   ) {
     super(message);
@@ -39,5 +41,6 @@ export class AiProviderError extends Error {
     this.statusCode = options?.statusCode ?? null;
     this.provider = options?.provider ?? null;
     this.safeDetail = options?.safeDetail ?? null;
+    this.retryAfterMs = options?.retryAfterMs ?? null;
   }
 }

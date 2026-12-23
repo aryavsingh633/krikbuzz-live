@@ -106,9 +106,19 @@ export interface ChatStreamEvent {
   };
 }
 
+export interface CommentaryStreamEvent {
+  type: 'commentary';
+  matchId: string;
+  ballSeq: number;
+  text: string;
+  model?: string;
+  createdAt?: string;
+}
+
 export type ServerStreamEvent =
   | BallEvent
   | ConnectedEvent
   | WsErrorEvent
   | LeaderboardUpdatedEvent
-  | ChatStreamEvent;
+  | ChatStreamEvent
+  | CommentaryStreamEvent;

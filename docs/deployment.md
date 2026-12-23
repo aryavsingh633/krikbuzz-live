@@ -76,6 +76,10 @@ All figures below are **rough pre-measurement planning estimates** assuming 2.0s
 - `OPENROUTER_API_KEY`, `AI_COMMENTARY_MODEL`, `AI_MODERATION_MODEL`, `AI_ASK_MODEL`, `AI_COMMENTARY_ENABLED`, `AI_COMMENTARY_MAX_RPM`
 - `ADMIN_EMAIL`, `ADMIN_PASSWORD` (used during initial seed only)
 
+### Mandatory Pre-Deployment AI Follow-Up Items (from Phase 8 Audit)
+- **Durable AI quota accounting:** Current `AiBudgetManager` counters are in-memory and reset on restart (seeding only approximates completed commentary batches and misses moderation, Ask the Match, and failed provider attempts). Implement durable tracking (`ai_usage_events` migration proposed in `docs/database-design.md`, or Redis when scaling horizontally) prior to production launch.
+- **Continuous commentary capacity:** Groq free tier (`30 RPM`, `1,000 RPD`, `8,000 TPM`, `200,000 TPD`) cannot support uninterrupted 24/7 commentary at a 2s delivery cadence (~43,200 balls/day, ~8,640 5-ball batches/day). Upgrade to sufficient paid quota or configure/document an approved commentary sampling/throttling policy before deployment.
+
 ---
 
 ## 4. Nginx WebSocket & Reverse Proxy Requirements

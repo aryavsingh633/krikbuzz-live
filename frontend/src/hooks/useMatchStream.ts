@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  applyCommentaryEvent,
   applyIncomingBall,
   buildMatchWebSocketUrl,
   computeReconnectDelayMs,
@@ -45,6 +46,10 @@ export interface UseMatchStreamResult {
   predictionRefreshVersion: number;
   /** Incremented on each WebSocket `connected` event so ChatPanel runs bounded catch-up. */
   chatSyncVersion: number;
+  /** Incremented on each WebSocket `connected` event for bounded commentary catch-up. */
+  commentarySyncVersion: number;
+  /** Attaches catch-up commentary fetched from REST without altering ball ordering or seq. */
+  applyCatchUpCommentaries: (items: ReadonlyArray<{ ballSeq: number; text: string }>) => void;
   errorMessage: string | null;
   retry: () => void;
 }
@@ -79,8 +84,12 @@ export function useMatchStream({
   const [leaderboardVersion, setLeaderboardVersion] = useState<number>(0);
   const [predictionRefreshVersion, setPredictionRefreshVersion] = useState<number>(0);
   const [chatSyncVersion, setChatSyncVersion] = useState<number>(0);
+  const [commentarySyncVersion, setCommentarySyncVersion] = useState<number>(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState<number>(0);
+
+  // Bounded cache handling commentary arriving before/after its corresponding ball delivery.
+  const commentaryBySeqRef = useRef<Map<number, string>>(new Map());
 
   // Store injectable factories & chat callback in refs so inline caller functions never tear down the socket.
   const socketFactoryRef = useRef(socketFactory);
@@ -249,6 +258,22 @@ export function useMatchStream({
           onChatEventRef.current?.(msg);
           return;
         }
+        if (msg.type === 'commentary') {
+          // Out-of-order commentary never alters ball sequence cursors or triggers /api/matches.
+          if (msg.matchId !== matchId) return;
+          const updated = applyCommentaryEvent(
+            streamStateRef.current.recentBalls,
+            commentaryBySeqRef.current,
+            msg.ballSeq,
+            msg.text,
+          );
+          if (updated.changed) {
+            commentaryBySeqRef.current = updated.commentaryBySeq;
+            streamStateRef.current = { ...streamStateRef.current, recentBalls: updated.recentBalls };
+            setRecentBalls(updated.recentBalls);
+          }
+          return;
+        }
         if (msg.type === 'connected') {
           // Future-cursor guard: if our local cursor is ahead of PostgreSQL (e.g. stale
           // client state or server rebuild), do NOT silently drop deliveries <= lastAppliedSeq.
@@ -287,6 +312,7 @@ export function useMatchStream({
           setLeaderboardVersion((v) => v + 1);
           setPredictionRefreshVersion((v) => v + 1);
           setChatSyncVersion((v) => v + 1);
+          setCommentarySyncVersion((v) => v + 1);
           if (stableTimerRef.current === null) {
             stableTimerRef.current = window.setTimeout(() => {
               stableTimerRef.current = null;
@@ -312,11 +338,21 @@ export function useMatchStream({
           return;
         }
 
+        // Attach cached early commentary if it arrived before the ball frame.
+        const cachedComm = commentaryBySeqRef.current.get(msg.seq);
+        const enrichedBalls =
+          cachedComm && !result.state.recentBalls[0]?.commentary
+            ? result.state.recentBalls.map((b) =>
+                b.seq === msg.seq ? { ...b, commentary: cachedComm } : b,
+              )
+            : result.state.recentBalls;
+        const enrichedState = { ...result.state, recentBalls: enrichedBalls };
+
         const transitioned =
           prevCycle !== msg.cycleNumber || prevInnings !== msg.innings;
-        streamStateRef.current = result.state;
-        setLastAppliedSeq(result.state.lastAppliedSeq);
-        setRecentBalls(result.state.recentBalls);
+        streamStateRef.current = enrichedState;
+        setLastAppliedSeq(enrichedState.lastAppliedSeq);
+        setRecentBalls(enrichedState.recentBalls);
         // Defense-in-depth: also refresh leaderboard on canonical over-completion or cycle
         // transition balls so a missed transient invalidation event never leaves standings stale
         // (never refreshes on every ordinary mid-over delivery).
@@ -469,6 +505,7 @@ export function useMatchStream({
       disposedRef.current = true;
       generationRef.current += 1;
       inFlightSnapshotRef.current = null;
+      commentaryBySeqRef.current = new Map();
       abortController.abort();
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('online', onOnline);
@@ -476,6 +513,29 @@ export function useMatchStream({
       closeActiveSocket();
     };
   }, [matchId, maxFeedSize, reloadNonce, refreshSnapshot, clearTimers, closeActiveSocket]);
+
+  const applyCatchUpCommentaries = useCallback(
+    (items: ReadonlyArray<{ ballSeq: number; text: string }>) => {
+      if (items.length === 0) return;
+      let balls = streamStateRef.current.recentBalls;
+      let map = commentaryBySeqRef.current;
+      let anyChanged = false;
+      for (const item of items) {
+        const res = applyCommentaryEvent(balls, map, item.ballSeq, item.text);
+        if (res.changed) {
+          balls = res.recentBalls;
+          map = res.commentaryBySeq;
+          anyChanged = true;
+        }
+      }
+      if (anyChanged) {
+        commentaryBySeqRef.current = map;
+        streamStateRef.current = { ...streamStateRef.current, recentBalls: balls };
+        setRecentBalls(balls);
+      }
+    },
+    [],
+  );
 
   return {
     status,
@@ -485,6 +545,8 @@ export function useMatchStream({
     leaderboardVersion,
     predictionRefreshVersion,
     chatSyncVersion,
+    commentarySyncVersion,
+    applyCatchUpCommentaries,
     errorMessage,
     retry,
   };

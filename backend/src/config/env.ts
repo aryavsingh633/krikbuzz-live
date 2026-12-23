@@ -32,12 +32,36 @@ export interface AppEnv {
   groqApiKey: string;
   groqBaseUrl: string;
   groqModerationModel: string;
+  groqCommentaryModel: string;
+  groqAskModel: string;
   openRouterApiKey: string;
   openRouterBaseUrl: string;
   openRouterModerationModel: string;
+  openRouterCommentaryModel: string;
+  openRouterAskModel: string;
   aiModerationTimeoutMs: number;
   aiModerationMaxConcurrent: number;
   aiModerationMaxRequestsPerMinute: number;
+  aiGlobalMaxRequestsPerMinute: number;
+  aiGlobalMaxRequestsPerDay: number;
+  aiGlobalMaxTokensPerMinute: number;
+  aiGlobalMaxTokensPerDay: number;
+  aiGlobalMaxConcurrent: number;
+  aiInteractiveReservedRpm: number;
+  aiInteractiveReservedRpd: number;
+  aiInteractiveReservedTpd: number;
+  aiCommentaryEnabled: boolean;
+  aiCommentaryBatchSize: number;
+  aiCommentaryBatchWaitMs: number;
+  aiCommentaryMaxConcurrent: number;
+  aiCommentaryTimeoutMs: number;
+  aiCommentaryMaxAttempts: number;
+  aiCommentaryLeaseMs: number;
+  aiCommentaryMaxPendingBacklog: number;
+  aiAskTimeoutMs: number;
+  aiAskMaxConcurrentGlobal: number;
+  aiAskMaxConcurrentPerIp: number;
+  aiAskRateLimitPerIpPerMinute: number;
 }
 
 const VALID_NODE_ENVS: ReadonlySet<string> = new Set([
@@ -351,6 +375,8 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     'groq.com',
   );
   const groqModerationModel = (raw.GROQ_MODERATION_MODEL ?? '').trim();
+  const groqCommentaryModel = (raw.GROQ_COMMENTARY_MODEL ?? '').trim();
+  const groqAskModel = (raw.GROQ_ASK_MODEL ?? '').trim();
 
   const openRouterApiKey = (raw.OPENROUTER_API_KEY ?? '').trim();
   const openRouterBaseUrl = validateProviderBaseUrl(
@@ -361,6 +387,8 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     'openrouter.ai',
   );
   const openRouterModerationModel = (raw.OPENROUTER_MODERATION_MODEL ?? '').trim();
+  const openRouterCommentaryModel = (raw.OPENROUTER_COMMENTARY_MODEL ?? '').trim();
+  const openRouterAskModel = (raw.OPENROUTER_ASK_MODEL ?? '').trim();
 
   const aiModerationTimeoutMs = parsePositiveInt(
     raw.AI_MODERATION_TIMEOUT_MS,
@@ -385,6 +413,170 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     'AI_MODERATION_MAX_REQUESTS_PER_MINUTE',
     1,
     10_000,
+    errors,
+  );
+
+  // Shared global provider budget across moderation + commentary + Ask the Match.
+  const aiGlobalMaxRequestsPerMinute = parsePositiveInt(
+    raw.AI_GLOBAL_MAX_REQUESTS_PER_MINUTE,
+    aiProvider === 'groq' ? 25 : 120,
+    'AI_GLOBAL_MAX_REQUESTS_PER_MINUTE',
+    1,
+    10_000,
+    errors,
+  );
+  const aiGlobalMaxRequestsPerDay = parsePositiveInt(
+    raw.AI_GLOBAL_MAX_REQUESTS_PER_DAY,
+    aiProvider === 'groq' ? 900 : 10_000,
+    'AI_GLOBAL_MAX_REQUESTS_PER_DAY',
+    1,
+    1_000_000,
+    errors,
+  );
+  const aiGlobalMaxTokensPerMinute = parsePositiveInt(
+    raw.AI_GLOBAL_MAX_TOKENS_PER_MINUTE,
+    aiProvider === 'groq' ? 7_000 : 100_000,
+    'AI_GLOBAL_MAX_TOKENS_PER_MINUTE',
+    100,
+    10_000_000,
+    errors,
+  );
+  // Conservative daily token cap (official Groq free tier for openai/gpt-oss-20b is 200,000 TPD).
+  const aiGlobalMaxTokensPerDay = parsePositiveInt(
+    raw.AI_GLOBAL_MAX_TOKENS_PER_DAY,
+    aiProvider === 'groq' ? 180_000 : 5_000_000,
+    'AI_GLOBAL_MAX_TOKENS_PER_DAY',
+    1_000,
+    100_000_000,
+    errors,
+  );
+  const aiGlobalMaxConcurrent = parsePositiveInt(
+    raw.AI_GLOBAL_MAX_CONCURRENT,
+    aiProvider === 'groq' ? 2 : 8,
+    'AI_GLOBAL_MAX_CONCURRENT',
+    1,
+    100,
+    errors,
+  );
+  const aiInteractiveReservedRpm = parsePositiveInt(
+    raw.AI_INTERACTIVE_RESERVED_RPM,
+    aiProvider === 'groq' ? 10 : 30,
+    'AI_INTERACTIVE_RESERVED_RPM',
+    0,
+    10_000,
+    errors,
+  );
+  const aiInteractiveReservedRpd = parsePositiveInt(
+    raw.AI_INTERACTIVE_RESERVED_RPD,
+    aiProvider === 'groq' ? 300 : 2_000,
+    'AI_INTERACTIVE_RESERVED_RPD',
+    0,
+    1_000_000,
+    errors,
+  );
+  const aiInteractiveReservedTpd = parsePositiveInt(
+    raw.AI_INTERACTIVE_RESERVED_TPD,
+    aiProvider === 'groq' ? 40_000 : 500_000,
+    'AI_INTERACTIVE_RESERVED_TPD',
+    0,
+    50_000_000,
+    errors,
+  );
+
+  const rawCommentaryEnabled = (raw.AI_COMMENTARY_ENABLED ?? 'false').trim().toLowerCase();
+  if (rawCommentaryEnabled !== 'true' && rawCommentaryEnabled !== 'false') {
+    errors.push(
+      `AI_COMMENTARY_ENABLED must be "true" or "false" (received "${raw.AI_COMMENTARY_ENABLED}")`,
+    );
+  }
+  const aiCommentaryEnabled = rawCommentaryEnabled === 'true';
+  const aiCommentaryBatchSize = parsePositiveInt(
+    raw.AI_COMMENTARY_BATCH_SIZE,
+    5,
+    'AI_COMMENTARY_BATCH_SIZE',
+    1,
+    10,
+    errors,
+  );
+  const aiCommentaryBatchWaitMs = parsePositiveInt(
+    raw.AI_COMMENTARY_BATCH_WAIT_MS,
+    2_500,
+    'AI_COMMENTARY_BATCH_WAIT_MS',
+    200,
+    30_000,
+    errors,
+  );
+  const aiCommentaryMaxConcurrent = parsePositiveInt(
+    raw.AI_COMMENTARY_MAX_CONCURRENT,
+    1,
+    'AI_COMMENTARY_MAX_CONCURRENT',
+    1,
+    10,
+    errors,
+  );
+  const aiCommentaryTimeoutMs = parsePositiveInt(
+    raw.AI_COMMENTARY_TIMEOUT_MS,
+    15_000,
+    'AI_COMMENTARY_TIMEOUT_MS',
+    1_000,
+    60_000,
+    errors,
+  );
+  const aiCommentaryMaxAttempts = parsePositiveInt(
+    raw.AI_COMMENTARY_MAX_ATTEMPTS,
+    3,
+    'AI_COMMENTARY_MAX_ATTEMPTS',
+    1,
+    10,
+    errors,
+  );
+  const aiCommentaryLeaseMs = parsePositiveInt(
+    raw.AI_COMMENTARY_LEASE_MS,
+    60_000,
+    'AI_COMMENTARY_LEASE_MS',
+    5_000,
+    300_000,
+    errors,
+  );
+  const aiCommentaryMaxPendingBacklog = parsePositiveInt(
+    raw.AI_COMMENTARY_MAX_PENDING_BACKLOG,
+    200,
+    'AI_COMMENTARY_MAX_PENDING_BACKLOG',
+    1,
+    10_000,
+    errors,
+  );
+
+  const aiAskTimeoutMs = parsePositiveInt(
+    raw.AI_ASK_TIMEOUT_MS,
+    10_000,
+    'AI_ASK_TIMEOUT_MS',
+    1_000,
+    30_000,
+    errors,
+  );
+  const aiAskMaxConcurrentGlobal = parsePositiveInt(
+    raw.AI_ASK_MAX_CONCURRENT_GLOBAL,
+    aiProvider === 'groq' ? 2 : 10,
+    'AI_ASK_MAX_CONCURRENT_GLOBAL',
+    1,
+    100,
+    errors,
+  );
+  const aiAskMaxConcurrentPerIp = parsePositiveInt(
+    raw.AI_ASK_MAX_CONCURRENT_PER_IP,
+    2,
+    'AI_ASK_MAX_CONCURRENT_PER_IP',
+    1,
+    20,
+    errors,
+  );
+  const aiAskRateLimitPerIpPerMinute = parsePositiveInt(
+    raw.AI_ASK_RATE_LIMIT_PER_IP_PER_MINUTE,
+    10,
+    'AI_ASK_RATE_LIMIT_PER_IP_PER_MINUTE',
+    1,
+    120,
     errors,
   );
 
@@ -424,11 +616,35 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     groqApiKey,
     groqBaseUrl,
     groqModerationModel,
+    groqCommentaryModel,
+    groqAskModel,
     openRouterApiKey,
     openRouterBaseUrl,
     openRouterModerationModel,
+    openRouterCommentaryModel,
+    openRouterAskModel,
     aiModerationTimeoutMs,
     aiModerationMaxConcurrent,
     aiModerationMaxRequestsPerMinute,
+    aiGlobalMaxRequestsPerMinute,
+    aiGlobalMaxRequestsPerDay,
+    aiGlobalMaxTokensPerMinute,
+    aiGlobalMaxTokensPerDay,
+    aiGlobalMaxConcurrent,
+    aiInteractiveReservedRpm,
+    aiInteractiveReservedRpd,
+    aiInteractiveReservedTpd,
+    aiCommentaryEnabled,
+    aiCommentaryBatchSize,
+    aiCommentaryBatchWaitMs,
+    aiCommentaryMaxConcurrent,
+    aiCommentaryTimeoutMs,
+    aiCommentaryMaxAttempts,
+    aiCommentaryLeaseMs,
+    aiCommentaryMaxPendingBacklog,
+    aiAskTimeoutMs,
+    aiAskMaxConcurrentGlobal,
+    aiAskMaxConcurrentPerIp,
+    aiAskRateLimitPerIpPerMinute,
   };
 }

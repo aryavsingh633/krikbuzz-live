@@ -12,7 +12,7 @@
 | **5** | Realtime WebSockets & Replay (M3) | Mandatory — **Complete** | 4 | Native `ws`, PostgreSQL replay |
 | **6** | Predictions & Live Leaderboard (M4) | Mandatory — **Complete** | 4, 5 | Prisma tx + constraints, WS events |
 | **7** | Fan Chat & AI Moderation (M5) | Mandatory — **Complete** | 2, 5 | In-memory limiter, OpenRouter `fetch`, WS |
-| **8** | Async AI Commentary & Ask the Match (M6) | Mandatory | 4, 5 | `ai_jobs` (`SKIP LOCKED`), OpenRouter `fetch` |
+| **8** | Async AI Commentary & Ask the Match (M6) | Mandatory — **Complete** | 4, 5 | `ai_jobs` (`SKIP LOCKED`), Groq/OpenRouter `fetch` |
 | **9** | Complete Responsive Frontend & Integration (M7) | Mandatory | 2, 5, 6, 7, 8 | React, Vite, React Router DOM, Tailwind, Context API, native `ws` |
 | **10** | Testing, Security & Performance Verification | Mandatory | 9 | Vitest, `fetch`, 50-client WS load script |
 | **11** | AWS EC2 Deployment | Mandatory | 10 | Ubuntu, Docker Compose, Nginx, Let's Encrypt |
@@ -103,6 +103,9 @@
 
 ### Phase 11 — AWS EC2 Deployment
 - **Objective:** Deploy single-origin production stack on AWS EC2 with Docker Compose, Nginx, Let's Encrypt HTTPS/WSS, and automated backups.
+- **Mandatory Pre-Deployment Follow-Up Items (from Phase 8 Audit):**
+  - **Durable AI quota accounting:** Replace single-instance in-memory counters (which reset on restart and omit moderation, Ask, and failed calls) with a durable PostgreSQL table (`ai_usage_events` proposed in `docs/database-design.md`) or Redis-backed counters before production deployment.
+  - **Continuous commentary capacity:** Groq free tier (`30 RPM`, `1,000 RPD`, `8,000 TPM`, `200,000 TPD`) cannot sustain uninterrupted 24/7 commentary at a 2s simulation cadence (~43,200 deliveries/day, ~8,640 5-ball batches/day). Before deployment, either provision a paid AI provider quota sized for continuous demand or explicitly document and configure an approved sampling/throttling policy that preserves interactive moderation and Ask reserves.
 - **Milestones:** Production Dockerfiles, `docker-compose.yml`, `nginx/nginx.conf`, TLS cert setup, backup cron script, public REST + WSS verification, simulator longevity check.
 - **Acceptance Criteria:** Public HTTPS `/api/health`, `/api/matches`, `/ws?matchId=demo`, and SPA all work cleanly on single origin; simulator ticks at ≤3s under normal operation 24/7.
 - **Verification:** Live public `curl`, WSS replay & 50-client smoke check, container restart recovery test.

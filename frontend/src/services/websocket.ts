@@ -2,6 +2,7 @@ import type {
   BallEvent,
   ChatMessageDto,
   ChatStreamEvent,
+  CommentaryStreamEvent,
   ConnectedEvent,
   LeaderboardUpdatedEvent,
   ServerStreamEvent,
@@ -113,6 +114,20 @@ export function parseServerStreamEvent(raw: string): ServerStreamEvent | null {
       return null;
     }
     return parsed as unknown as ChatStreamEvent;
+  }
+
+  if (parsed.type === 'commentary') {
+    if (
+      typeof parsed.matchId !== 'string' ||
+      typeof parsed.ballSeq !== 'number' ||
+      !Number.isSafeInteger(parsed.ballSeq) ||
+      parsed.ballSeq < 1 ||
+      typeof parsed.text !== 'string' ||
+      parsed.text.trim().length === 0
+    ) {
+      return null;
+    }
+    return parsed as unknown as CommentaryStreamEvent;
   }
 
   if (parsed.type === 'ball') {
@@ -357,4 +372,56 @@ export function mergeChatMessages(
 
   if (sorted.length <= maxItems) return sorted;
   return sorted.slice(sorted.length - maxItems);
+}
+
+export const MAX_COMMENTARY_CACHE = 200;
+
+/**
+ * Pure commentary attachment helper handling out-of-order and early-arrival commentary:
+ * - Updates matching BallEvent in `recentBalls` when present (dedupes identical text).
+ * - Stores commentary in a bounded `commentaryBySeq` map so commentary arriving BEFORE its
+ *   ball (or during history fetch) attaches immediately once that ball arrives.
+ * - Never modifies ball ordering or sequence numbers.
+ */
+export function applyCommentaryEvent(
+  recentBalls: readonly BallEvent[],
+  commentaryBySeq: ReadonlyMap<number, string>,
+  ballSeq: number,
+  text: string,
+  maxCache: number = MAX_COMMENTARY_CACHE,
+): {
+  recentBalls: BallEvent[];
+  commentaryBySeq: Map<number, string>;
+  changed: boolean;
+} {
+  const existing = commentaryBySeq.get(ballSeq);
+  if (existing === text) {
+    return {
+      recentBalls: recentBalls as BallEvent[],
+      commentaryBySeq: commentaryBySeq as Map<number, string>,
+      changed: false,
+    };
+  }
+
+  const nextMap = new Map(commentaryBySeq);
+  nextMap.delete(ballSeq);
+  nextMap.set(ballSeq, text);
+  while (nextMap.size > maxCache) {
+    const oldestKey = nextMap.keys().next().value;
+    if (oldestKey === undefined) break;
+    nextMap.delete(oldestKey);
+  }
+
+  let updatedAny = false;
+  const nextBalls = recentBalls.map((b) => {
+    if (b.seq !== ballSeq || b.commentary === text) return b;
+    updatedAny = true;
+    return { ...b, commentary: text };
+  });
+
+  return {
+    recentBalls: updatedAny ? nextBalls : (recentBalls as BallEvent[]),
+    commentaryBySeq: nextMap,
+    changed: true,
+  };
 }

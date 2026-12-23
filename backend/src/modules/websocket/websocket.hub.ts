@@ -9,6 +9,11 @@ import {
   type ChatBroadcastEvent,
   type ChatHistoryCursor,
 } from '../chat/index.js';
+import {
+  fetchCommentaryUpdatedSince,
+  getLatestCommentaryCursorTs,
+  type CommentaryBroadcastEvent,
+} from '../commentary/index.js';
 import { fetchBallBatch } from '../matches/matches.service.js';
 import type { SimulatorService } from '../simulator/index.js';
 import { MatchPublicationCoordinator } from './websocket.publication.js';
@@ -40,6 +45,12 @@ export function createPrismaWsDataAccess(prisma: PrismaClient): WsDataAccess {
     fetchChatMessagesAfter(matchId, after, limit) {
       return fetchApprovedChatMessagesAfter(prisma, matchId, after, limit);
     },
+    getLatestCommentaryCursorTs(matchId) {
+      return getLatestCommentaryCursorTs(prisma, matchId);
+    },
+    fetchCommentaryUpdatedSince(matchId, sinceCursorTs, limit) {
+      return fetchCommentaryUpdatedSince(prisma, matchId, sinceCursorTs, limit);
+    },
   };
 }
 
@@ -55,10 +66,13 @@ export class WebSocketHub {
   private readonly simulatorUnsubs: Array<() => void> = [];
   private readonly replaySemaphore: ReplaySemaphore;
   private readonly activeReplayTasks: Set<Promise<void>> = new Set();
-  // Chat recovery state is completely independent of cricket delivery sequences/coordinators.
+  // Chat & commentary recovery state is completely independent of cricket delivery sequences.
   private readonly lastChatCursors: Map<string, ChatHistoryCursor | null> = new Map();
   private readonly recentChatIds: Map<string, Set<string>> = new Map();
   private readonly chatReconcileInFlight: Set<string> = new Set();
+  private readonly lastCommentaryCursors: Map<string, string | null> = new Map();
+  private readonly recentCommentarySeqs: Map<string, Set<number>> = new Map();
+  private readonly commentaryReconcileInFlight: Set<string> = new Set();
 
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private reconcileTimer: NodeJS.Timeout | null = null;
@@ -133,10 +147,11 @@ export class WebSocketHub {
     }, this.config.reconcileIntervalMs);
     this.reconcileTimer.unref();
 
-    // Independent low-frequency chat recovery sweep (never blocks ball replay or simulator).
+    // Independent low-frequency chat & commentary recovery sweep (never blocks ball replay).
     this.chatReconcileTimer = setInterval(() => {
       for (const matchId of this.rooms.keys()) {
         void this.reconcileChat(matchId);
+        void this.reconcileCommentary(matchId);
       }
     }, 5_000);
     this.chatReconcileTimer.unref();
@@ -193,6 +208,102 @@ export class WebSocketHub {
       } catch {
         this.cleanupClient(client);
       }
+    }
+  }
+
+  /**
+   * Broadcasts a persisted AI commentary event to LIVE subscribers without touching cricket
+   * delivery sequence cursors. Tracks recent ballSeq values in a bounded FIFO set to avoid
+   * redundant duplicates during overlapping commentary reconciliation.
+   */
+  broadcastCommentary(event: CommentaryBroadcastEvent): void {
+    if (this.closing) return;
+    this.recordSentCommentarySeq(event.matchId, event.ballSeq);
+    this.broadcastNonBallEvent(event.matchId, event as unknown as Record<string, unknown>);
+  }
+
+  private recordSentCommentarySeq(matchId: string, ballSeq: number): void {
+    let seen = this.recentCommentarySeqs.get(matchId);
+    if (!seen) {
+      seen = new Set();
+      this.recentCommentarySeqs.set(matchId, seen);
+    }
+    seen.delete(ballSeq);
+    seen.add(ballSeq);
+    while (seen.size > 1_000) {
+      const oldest = seen.values().next().value;
+      if (oldest === undefined) break;
+      seen.delete(oldest);
+    }
+  }
+
+  /**
+   * Recovers missed persisted AI commentary broadcasts (including older balls whose commentary
+   * finished AFTER newer balls' commentary) via a 10-second `created_at` overlap window.
+   */
+  async reconcileCommentary(matchId: string): Promise<number> {
+    if (
+      this.closing ||
+      !this.dataAccess.getLatestCommentaryCursorTs ||
+      !this.dataAccess.fetchCommentaryUpdatedSince ||
+      this.commentaryReconcileInFlight.has(matchId)
+    ) {
+      return 0;
+    }
+
+    const room = this.rooms.get(matchId);
+    if (!room || room.size === 0) return 0;
+
+    const OVERLAP_LOOKBACK_MS = 10_000;
+    this.commentaryReconcileInFlight.add(matchId);
+    try {
+      if (!this.lastCommentaryCursors.has(matchId)) {
+        const latestTs = await this.dataAccess.getLatestCommentaryCursorTs(matchId);
+        if (this.closing || !this.rooms.has(matchId)) return 0;
+        if (latestTs) {
+          const seedFrom = subtractMsFromCursorTimestamp(latestTs, OVERLAP_LOOKBACK_MS);
+          const recent = await this.dataAccess.fetchCommentaryUpdatedSince(matchId, seedFrom, 200);
+          if (this.closing || !this.rooms.has(matchId)) return 0;
+          for (const rec of recent) {
+            this.recordSentCommentarySeq(matchId, rec.ballSeq);
+          }
+        }
+        this.lastCommentaryCursors.set(matchId, latestTs);
+        return 0;
+      }
+
+      const currentTs = this.lastCommentaryCursors.get(matchId) ?? null;
+      const sinceTs = currentTs ? subtractMsFromCursorTimestamp(currentTs, OVERLAP_LOOKBACK_MS) : null;
+      const rows = await this.dataAccess.fetchCommentaryUpdatedSince(matchId, sinceTs, 200);
+      if (this.closing || !this.rooms.has(matchId) || rows.length === 0) return 0;
+
+      let emitted = 0;
+      let newestTs = currentTs;
+      for (const rec of rows) {
+        const seen = this.recentCommentarySeqs.get(matchId);
+        if (!seen?.has(rec.ballSeq)) {
+          this.broadcastCommentary({
+            type: 'commentary',
+            matchId: rec.matchId,
+            ballSeq: rec.ballSeq,
+            text: rec.text,
+            model: rec.model,
+            createdAt: rec.createdAt,
+          });
+          emitted += 1;
+        }
+        if (!newestTs || rec.cursorTs > newestTs) {
+          newestTs = rec.cursorTs;
+        }
+      }
+      if (!this.closing && this.rooms.has(matchId) && newestTs) {
+        this.lastCommentaryCursors.set(matchId, newestTs);
+      }
+      return emitted;
+    } catch {
+      return 0;
+    } finally {
+      this.commentaryReconcileInFlight.delete(matchId);
     }
   }
 
@@ -724,6 +835,8 @@ export class WebSocketHub {
         this.rooms.delete(client.matchId);
         this.lastChatCursors.delete(client.matchId);
         this.recentChatIds.delete(client.matchId);
+        this.lastCommentaryCursors.delete(client.matchId);
+        this.recentCommentarySeqs.delete(client.matchId);
         // Prune inactive coordinators for matches without an attached simulator to bound memory.
         if (!this.attachedSimulatorMatches.has(client.matchId)) {
           const coord = this.coordinators.get(client.matchId);
@@ -758,6 +871,9 @@ export class WebSocketHub {
     this.lastChatCursors.clear();
     this.recentChatIds.clear();
     this.chatReconcileInFlight.clear();
+    this.lastCommentaryCursors.clear();
+    this.recentCommentarySeqs.clear();
+    this.commentaryReconcileInFlight.clear();
 
     for (const unsub of this.simulatorUnsubs) {
       unsub();

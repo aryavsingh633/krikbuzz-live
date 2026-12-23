@@ -3,6 +3,7 @@ import { assertAllowedKeys, isPlainObject } from '../../utils/validators.js';
 import {
   AiProviderError,
   parseModelJsonObject,
+  type AiBudgetManager,
   type AiClient,
   type AiProviderName,
 } from '../ai/index.js';
@@ -63,6 +64,8 @@ export interface CreateChatModeratorOptions {
   provider?: AiProviderName;
   /** Global rolling-window request cap per 60s across all users (single-instance). */
   maxRequestsPerMinute?: number;
+  /** Optional shared cross-feature budget manager (moderation + commentary + Ask). */
+  budget?: AiBudgetManager;
   now?: () => number;
 }
 
@@ -151,6 +154,22 @@ export function createChatModerator(options: CreateChatModeratorOptions): ChatMo
 
       globalTimestamps.push(currentTime);
       activeCalls += 1;
+      const budgetAcquire = options.budget
+        ? options.budget.tryAcquire('moderation', 450)
+        : null;
+      if (budgetAcquire && !budgetAcquire.allowed) {
+        activeCalls = Math.max(0, activeCalls - 1);
+        console.warn(
+          `[chat-moderation] provider=${providerLabel} model=${modelLabel} code=${budgetAcquire.reason} retryAfterMs=${budgetAcquire.retryAfterMs}`,
+        );
+        throw new AppError(
+          503,
+          'Chat moderation is temporarily busy. Please try again shortly.',
+          'MODERATION_UNAVAILABLE',
+        );
+      }
+
+      let usedTokens: number | undefined;
       try {
         // JSON-stringify user text so embedded tags like "</fan_message>" cannot break framing.
         const framedInput = `<fan_message>${JSON.stringify(text)}</fan_message>`;
@@ -167,9 +186,13 @@ export function createChatModerator(options: CreateChatModeratorOptions): ChatMo
           timeoutMs: options.timeoutMs,
           responseFormat: MODERATION_JSON_SCHEMA,
         });
+        usedTokens = result.totalTokens;
 
         return parseModerationDecision(result.content);
       } catch (err) {
+        if (err instanceof AiProviderError && err.code === 'AI_RATE_LIMITED') {
+          options.budget?.recordProviderRateLimit(err.retryAfterMs);
+        }
         if (err instanceof AppError) {
           throw err;
         }
@@ -190,6 +213,9 @@ export function createChatModerator(options: CreateChatModeratorOptions): ChatMo
           'MODERATION_UNAVAILABLE',
         );
       } finally {
+        if (budgetAcquire?.allowed) {
+          budgetAcquire.reservation.release(usedTokens);
+        }
         activeCalls = Math.max(0, activeCalls - 1);
       }
     },

@@ -2,8 +2,8 @@
 
 A mobile-first, real-time cricket match centre with live ball-by-ball updates, fan predictions, moderation-backed chat, and grounded AI commentary (India AI Open Round 2 — Full Stack Developer: Build).
 
-> **Current Status:** Phase 7 complete (persistent fan chat via `POST /api/matches/:id/chat` & `GET /api/matches/:id/chat` with microsecond-exact keyset cursors, reusable OpenRouter `fetch` client, fail-closed AI moderation returning `422`/`503`, synchronous rolling-window `5 msgs / 10s` per-user rate limiter, non-ball WS `chat` broadcast + independent chat reconciliation, and accessible `ChatPanel` on `/matches/demo`).
-> Async AI commentary / Ask the Match and full visual redesign are planned for Phases 8–9.
+> **Current Status:** Phase 8 complete (shared `AiBudgetManager` across moderation/commentary/Ask with interactive quota reservation & `429` cooldown, atomic `ai_jobs` commentary enqueue, fenced `FOR UPDATE SKIP LOCKED` batched `AiCommentaryWorker` with factual grounding validation, non-ball WS `commentary` broadcast + overlap recovery + `GET /api/matches/:id/commentary`, grounded public `POST /api/matches/:id/ask` using 13 allowlisted `REPEATABLE READ` statistics functions, inline AI commentary display, and `AskMatchPanel` on `/matches/demo`).
+> Full responsive Phase 9 visual redesign and Phase 10–11 deployment remain pending.
 > The permanent `demo` match (T20, India vs Australia) is explicitly marked `isSimulated: true` and uses fictional/simulated data, not real international cricket scores.
 
 ---

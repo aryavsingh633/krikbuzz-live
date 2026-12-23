@@ -7,7 +7,17 @@ import {
 } from './middleware/auth-rate-limit.js';
 import { createAuthenticate } from './middleware/authenticate.js';
 import { authorize } from './middleware/authorize.js';
-import { createAiClient, createAiModerationConfig } from './modules/ai/index.js';
+import {
+  AiBudgetManager,
+  createAiClient,
+  createAiModerationConfig,
+} from './modules/ai/index.js';
+import {
+  createAskIntentClassifier,
+  createAskRouter,
+  createAskService,
+  type AskIntentClassifier,
+} from './modules/ask/index.js';
 import { createAuthRouter } from './modules/auth/auth.routes.js';
 import { createAuthService } from './modules/auth/auth.service.js';
 import {
@@ -19,6 +29,10 @@ import {
   type ChatModerator,
   type ChatRateLimiter,
 } from './modules/chat/index.js';
+import {
+  createCommentaryRouter,
+  type CommentaryRuntimeStatus,
+} from './modules/commentary/index.js';
 import { createMatchesRouter } from './modules/matches/matches.routes.js';
 import { createMatchesService } from './modules/matches/matches.service.js';
 import { createLeaderboardRouter, createLeaderboardService } from './modules/leaderboard/index.js';
@@ -48,18 +62,38 @@ export interface CreateAppOptions {
         | 'groqApiKey'
         | 'groqBaseUrl'
         | 'groqModerationModel'
+        | 'groqCommentaryModel'
+        | 'groqAskModel'
         | 'openRouterApiKey'
         | 'openRouterBaseUrl'
         | 'openRouterModerationModel'
+        | 'openRouterCommentaryModel'
+        | 'openRouterAskModel'
         | 'aiModerationTimeoutMs'
         | 'aiModerationMaxConcurrent'
         | 'aiModerationMaxRequestsPerMinute'
+        | 'aiGlobalMaxRequestsPerMinute'
+        | 'aiGlobalMaxRequestsPerDay'
+        | 'aiGlobalMaxTokensPerMinute'
+        | 'aiGlobalMaxTokensPerDay'
+        | 'aiGlobalMaxConcurrent'
+        | 'aiInteractiveReservedRpm'
+        | 'aiInteractiveReservedRpd'
+        | 'aiInteractiveReservedTpd'
+        | 'aiAskTimeoutMs'
+        | 'aiAskMaxConcurrentGlobal'
+        | 'aiAskMaxConcurrentPerIp'
+        | 'aiAskRateLimitPerIpPerMinute'
       >
     >;
   rateLimiter?: AuthRateLimiter;
   chatPostRateLimiter?: ChatRateLimiter;
   chatReadRateLimiter?: ChatRateLimiter;
+  askRateLimiter?: ChatRateLimiter;
+  aiBudget?: AiBudgetManager;
   chatModerator?: ChatModerator;
+  askIntentClassifier?: AskIntentClassifier;
+  getCommentaryStatus?: () => Promise<CommentaryRuntimeStatus>;
   onChatMessageCommitted?: (event: ChatBroadcastEvent) => void;
   /** Optional shared SimulatorService for the demo match (ensures API & scheduler share cache). */
   demoSimulatorService?: SimulatorService;
@@ -163,15 +197,37 @@ export function createApp(options: CreateAppOptions = {}) {
       aiModerationMaxRequestsPerMinute:
         options.env.aiModerationMaxRequestsPerMinute ?? (aiProvider === 'groq' ? 25 : 120),
     });
+    const aiBudget =
+      options.aiBudget ??
+      new AiBudgetManager({
+        provider: aiConfig.provider,
+        maxRequestsPerMinute:
+          options.env.aiGlobalMaxRequestsPerMinute ?? (aiProvider === 'groq' ? 25 : 120),
+        maxRequestsPerDay:
+          options.env.aiGlobalMaxRequestsPerDay ?? (aiProvider === 'groq' ? 900 : 10_000),
+        maxTokensPerMinute:
+          options.env.aiGlobalMaxTokensPerMinute ?? (aiProvider === 'groq' ? 7_000 : 100_000),
+        maxTokensPerDay:
+          options.env.aiGlobalMaxTokensPerDay ?? (aiProvider === 'groq' ? 180_000 : 5_000_000),
+        maxConcurrent: options.env.aiGlobalMaxConcurrent ?? (aiProvider === 'groq' ? 2 : 8),
+        interactiveReservedRpm:
+          options.env.aiInteractiveReservedRpm ?? (aiProvider === 'groq' ? 10 : 30),
+        interactiveReservedRpd:
+          options.env.aiInteractiveReservedRpd ?? (aiProvider === 'groq' ? 300 : 2_000),
+        interactiveReservedTpd:
+          options.env.aiInteractiveReservedTpd ?? (aiProvider === 'groq' ? 40_000 : 500_000),
+      });
+    const sharedAiClient = createAiClient(aiConfig);
     const chatModerator =
       options.chatModerator ??
       createChatModerator({
-        client: createAiClient(aiConfig),
+        client: sharedAiClient,
         provider: aiConfig.provider,
         model: aiConfig.moderationModel,
         timeoutMs: aiConfig.moderationTimeoutMs,
         maxConcurrent: aiConfig.moderationMaxConcurrent,
         maxRequestsPerMinute: aiConfig.moderationMaxRequestsPerMinute,
+        budget: aiBudget,
       });
     const chatPostRateLimiter = options.chatPostRateLimiter ?? createChatRateLimiter();
     const chatReadRateLimiter =
@@ -196,6 +252,49 @@ export function createApp(options: CreateAppOptions = {}) {
         authorizeParticipant: authorize('FAN', 'ADMIN'),
         postRateLimit: chatPostRateLimiter.middleware,
         readRateLimit: chatReadRateLimiter.middleware,
+      }),
+    );
+
+    // Public commentary catch-up & accurate status endpoint for reconnect recovery.
+    app.use(
+      '/api/matches',
+      createCommentaryRouter({
+        prisma,
+        getStatus: options.getCommentaryStatus,
+      }),
+    );
+
+    // Public grounded Ask the Match endpoint protected by per-IP rate & concurrency caps.
+    const askModel =
+      aiProvider === 'groq'
+        ? (options.env.groqAskModel ?? '')
+        : (options.env.openRouterAskModel ?? '');
+    const askClassifier =
+      options.askIntentClassifier ??
+      createAskIntentClassifier({
+        client: sharedAiClient,
+        model: askModel,
+        timeoutMs: options.env.aiAskTimeoutMs ?? 10_000,
+        budget: aiBudget,
+      });
+    const askService = createAskService(prisma, askClassifier);
+    const askRateLimiter =
+      options.askRateLimiter ??
+      createChatRateLimiter({
+        maxRequests: options.env.aiAskRateLimitPerIpPerMinute ?? 10,
+        windowMs: 60_000,
+        keyStrategy: 'ip',
+        code: 'ASK_RATE_LIMITED',
+        message: 'Too many Ask the Match questions. Please wait a minute and try again.',
+      });
+    app.use(
+      '/api/matches',
+      createAskRouter({
+        askService,
+        rateLimit: askRateLimiter.middleware,
+        maxConcurrentGlobal:
+          options.env.aiAskMaxConcurrentGlobal ?? (aiProvider === 'groq' ? 2 : 10),
+        maxConcurrentPerIp: options.env.aiAskMaxConcurrentPerIp ?? 2,
       }),
     );
   }

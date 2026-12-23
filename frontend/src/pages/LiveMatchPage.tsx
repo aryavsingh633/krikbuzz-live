@@ -1,5 +1,10 @@
-import { useCallback, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
+import {
+  fetchCommentaryStateRequest,
+  type CommentaryStatusMode,
+} from '../api/ask';
+import { AskMatchPanel } from '../components/AskMatchPanel';
 import { ChatPanel } from '../components/ChatPanel';
 import { LeaderboardPanel } from '../components/LeaderboardPanel';
 import { PredictionPanel } from '../components/PredictionPanel';
@@ -66,9 +71,38 @@ export function LiveMatchPage() {
     leaderboardVersion,
     predictionRefreshVersion,
     chatSyncVersion,
+    commentarySyncVersion,
+    applyCatchUpCommentaries,
     errorMessage,
     retry,
   } = useMatchStream({ matchId, onChatEvent: handleChatEvent });
+
+  const [commentaryMode, setCommentaryMode] = useState<CommentaryStatusMode | null>(null);
+  const recentBallsRef = useRef(recentBalls);
+  recentBallsRef.current = recentBalls;
+  const prevCommSyncRef = useRef<number>(-1);
+  useEffect(() => {
+    prevCommSyncRef.current = -1;
+    setCommentaryMode(null);
+  }, [matchId]);
+  useEffect(() => {
+    if (commentarySyncVersion === prevCommSyncRef.current) return;
+    prevCommSyncRef.current = commentarySyncVersion;
+    const currentBalls = recentBallsRef.current;
+    const minVisibleSeq =
+      currentBalls.length > 0 ? Math.max(0, Math.min(...currentBalls.map((b) => b.seq)) - 1) : 0;
+    const controller = new AbortController();
+    void fetchCommentaryStateRequest(matchId, minVisibleSeq, undefined, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        if (res.status) setCommentaryMode(res.status.mode);
+        if (res.commentaries.length > 0) {
+          applyCatchUpCommentaries(res.commentaries);
+        }
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [commentarySyncVersion, matchId, applyCatchUpCommentaries]);
   const statusInfo = STATUS_META[status];
   const innings = match?.currentInnings ?? null;
 
@@ -200,6 +234,8 @@ export function LiveMatchPage() {
               registerChatListener={registerChatListener}
             />
 
+            <AskMatchPanel matchId={match.id} />
+
             <section
               aria-labelledby="feed-heading"
               className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 sm:p-6"
@@ -228,6 +264,21 @@ export function LiveMatchPage() {
                       </span>
                       <div className="min-w-0 flex-1">
                         <p className="text-sm text-slate-100">{ball.description}</p>
+                        {ball.commentary ? (
+                          <p className="mt-1 rounded border border-emerald-500/20 bg-emerald-500/5 px-2 py-1 text-xs text-emerald-200">
+                            <span className="mr-1.5 font-semibold text-emerald-300">AI:</span>
+                            {ball.commentary}
+                          </p>
+                        ) : (
+                          <p className="mt-0.5 text-[11px] text-slate-500">
+                            Play-by-play ·{' '}
+                            {commentaryMode === 'disabled'
+                              ? 'AI commentary disabled'
+                              : commentaryMode === 'unavailable'
+                                ? 'AI commentary temporarily unavailable'
+                                : 'AI commentary pending'}
+                          </p>
+                        )}
                         <p className="mt-0.5 text-xs text-slate-400">
                           Cycle #{ball.cycleNumber} · Inn {ball.innings} · {ball.score.runs}/
                           {ball.score.wickets} ({ball.score.overs}) · Seq #{ball.seq}

@@ -251,24 +251,28 @@
 - **Response (`200`):** `{ matchId, messages: ChatMessageDto[], hasMore, nextBeforeCursor, nextAfterCursor, latestCursor }` in chronological order (`oldest -> newest`). Returns only `APPROVED` messages and safe public fields. Chat history spans match cycles on the permanent `demo` match.
 
 ### 1.9 Ask the Match
-- **`POST /api/matches/:id/ask`**
-- **Auth:** **Public access** (approved) protected by IP-based rate limiting (`10 req/min/IP`), **concurrent-request caps** (e.g., max `2` in-flight requests per IP and max `10` globally), question-length validation, and AI usage controls.
+- **`POST /api/matches/:id/ask`** *(Phase 8 implemented)*
+- **Auth:** **Public access** protected by IP-based rolling rate limit (`AI_ASK_RATE_LIMIT_PER_IP_PER_MINUTE`, default `10 req/min/IP`), concurrent-request caps (`max 2/IP`, `max 2` Groq / `10` OpenRouter global), and the shared `AiBudgetManager` (`ask` interactive priority).
 - **Request:**
   ```json
   { "question": "Who is the top scorer in this innings?" }
   ```
-- **Validation:** `question` trimmed string, 3–300 chars.
+- **Validation:** Plain JSON object containing only `question` (rejects unexpected fields with `400`). Trimmed string, `3–300` Unicode code points, no control chars. Obvious prompt-injection/SQL/secret-exfiltration attempts return `200` refusal (`grounded: false`) locally with zero LLM calls.
 - **Response (`200`):**
   ```json
   {
-    "answer": "In the current innings (Innings 1, Cycle 1), V. Kohli is the top scorer with 42 runs off 26 balls.",
+    "answer": "V. Kohli is the top scorer with 42 runs off 26 balls (4 fours, 2 sixes, SR 161.5). (Cycle #1, Innings 1, 7.2 ov, Seq #44)",
     "grounded": true,
-    "intent": "TOP_SCORER"
+    "intent": "TOP_SCORERS",
+    "snapshot": { "matchId": "demo", "cycleNumber": 1, "innings": 1, "lastSeq": 44, "overs": "7.2", "score": "68/2" }
   }
   ```
-  *`grounded` and `intent` are non-breaking helpful metadata; `answer` is always present.*
-  If unsupported or unverifiable, returns `200` with a clear refusal in `answer` and `"grounded": false`.
-- **Errors:** `400` invalid question, `404` match not found, `429` rate limit, `503` AI unavailable (only if intent classifier fails).
+  *Preserves the required `{"answer":"..."}` contract.* Unsupported/unknown questions return `200` with `"grounded": false` and explicit refusal.
+- **Errors:** `400` invalid question, `404` match not found, `429` rate/concurrency limit, `503` AI unavailable.
+
+#### Additional Public Read Endpoint: `GET /api/matches/:id/commentary`
+- **Query Params:** `afterSeq` (non-negative integer, default `0`), `limit` (`1..200`, default `60`).
+- **Response (`200`):** `{ matchId, commentaries: [{ ballSeq, text, model, createdAt }] }` ascending by `ballSeq`. Supports bounded commentary catch-up after WebSocket reconnect.
 
 ### 1.10 Trigger Simulation (Admin Only)
 - **`POST /api/matches/:id/simulate`**

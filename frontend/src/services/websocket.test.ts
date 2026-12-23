@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applyCommentaryEvent,
   applyIncomingBall,
   buildMatchWebSocketUrl,
   computeReconnectDelayMs,
@@ -380,5 +381,96 @@ describe('frontend websocket service helpers', () => {
       200,
     );
     expect(sameMs.map((m) => m.id)).toEqual(['z-earlier-micros', 'a-later-micros']);
+  });
+
+  it('parses commentary WS events and attaches early/late/duplicate commentary safely', () => {
+    const valid = parseServerStreamEvent(
+      JSON.stringify({ type: 'commentary', matchId: 'demo', ballSeq: 7, text: 'Four runs for IND.' }),
+    );
+    expect(valid?.type).toBe('commentary');
+    expect(
+      parseServerStreamEvent(JSON.stringify({ type: 'commentary', matchId: 'demo', ballSeq: 0, text: 'bad' })),
+    ).toBeNull();
+
+    // Early arrival before ball 7 exists in recentBalls -> cached cleanly!
+    const early = applyCommentaryEvent([], new Map(), 7, 'Four runs for IND.');
+    expect(early.changed).toBe(true);
+    expect(early.commentaryBySeq.get(7)).toBe('Four runs for IND.');
+
+    // Duplicate text ignored cleanly.
+    const dup = applyCommentaryEvent([], early.commentaryBySeq, 7, 'Four runs for IND.');
+    expect(dup.changed).toBe(false);
+
+    // Attaches to existing ball without altering seq or order.
+    const balls = [
+      {
+        type: 'ball' as const,
+        seq: 8,
+        matchId: 'demo',
+        cycleNumber: 1,
+        innings: 1,
+        over: 2,
+        ballInOver: 2,
+        deliveryIndexInOver: 2,
+        isLegal: true,
+        battingRuns: 1,
+        extraType: 'NONE' as const,
+        extraRuns: 0,
+        wideRuns: 0,
+        noBallRuns: 0,
+        byeRuns: 0,
+        legByeRuns: 0,
+        totalRuns: 1,
+        isBoundary: false,
+        completedRuns: 1,
+        isWicket: false,
+        wicketType: null,
+        batter: 'A',
+        nonStriker: 'B',
+        bowler: 'C',
+        dismissedPlayer: null,
+        eventCode: '1',
+        description: '1 run',
+        commentary: null,
+        score: { runs: 10, wickets: 0, overs: '1.2', legalBalls: 8, runRate: 7.5 },
+        createdAt: '2026-12-23T00:00:00Z',
+      },
+      {
+        type: 'ball' as const,
+        seq: 7,
+        matchId: 'demo',
+        cycleNumber: 1,
+        innings: 1,
+        over: 2,
+        ballInOver: 1,
+        deliveryIndexInOver: 1,
+        isLegal: true,
+        battingRuns: 4,
+        extraType: 'NONE' as const,
+        extraRuns: 0,
+        wideRuns: 0,
+        noBallRuns: 0,
+        byeRuns: 0,
+        legByeRuns: 0,
+        totalRuns: 4,
+        isBoundary: true,
+        completedRuns: 0,
+        isWicket: false,
+        wicketType: null,
+        batter: 'A',
+        nonStriker: 'B',
+        bowler: 'C',
+        dismissedPlayer: null,
+        eventCode: '4',
+        description: 'Four',
+        commentary: null,
+        score: { runs: 9, wickets: 0, overs: '1.1', legalBalls: 7, runRate: 7.71 },
+        createdAt: '2026-12-23T00:00:00Z',
+      },
+    ];
+    const attached = applyCommentaryEvent(balls, new Map(), 7, 'Grounded line for 7.');
+    expect(attached.recentBalls.map((b) => b.seq)).toEqual([8, 7]);
+    expect(attached.recentBalls[1]!.commentary).toBe('Grounded line for 7.');
+    expect(attached.recentBalls[0]!.commentary).toBeNull();
   });
 });

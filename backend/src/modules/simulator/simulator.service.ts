@@ -10,6 +10,10 @@ import {
   type MatchResultOutcome,
 } from '../scoring/index.js';
 import {
+  buildCommentaryContext,
+  enqueueCommentaryJobInTx,
+} from '../commentary/index.js';
+import {
   settlePredictionsForOver,
   voidUnplayedPendingPredictions,
 } from '../predictions/predictions.settlement.js';
@@ -63,13 +67,21 @@ export class OverResultConflictError extends Error {
  * - Caches active InningsState for O(P) incremental scoring, updating cache ONLY after commit.
  * - Emits post-commit listener events strictly after commit (never rolls back on listener error).
  */
+export interface SimulatorCommentaryOptions {
+  enabled: boolean;
+  maxAttempts: number;
+  maxPendingBacklog: number;
+}
+
 export class SimulatorService {
   private cachedContext: ActiveMatchContext | null = null;
   private readonly listeners: Set<DeliveryCommittedListener> = new Set();
+  private lastBacklogWarnMs = 0;
 
   constructor(
     private readonly prisma: PrismaClient,
     private readonly matchId: string,
+    private readonly commentaryOptions?: SimulatorCommentaryOptions,
   ) {}
 
   onDeliveryCommitted(listener: DeliveryCommittedListener): () => void {
@@ -163,7 +175,7 @@ export class SimulatorService {
 
           // 7. Persist immutable BallDelivery row with lossless Phase 4 fields.
           const now = new Date();
-          await tx.ballDelivery.create({
+          const savedDelivery = await tx.ballDelivery.create({
             data: toBallDeliveryCreateData({
               matchId: this.matchId,
               matchCycleId: ctx.cycleId,
@@ -173,7 +185,33 @@ export class SimulatorService {
               completedRuns: generated.completedRuns,
               incomingBatterId: generated.incomingBatterId,
             }),
+            select: { id: true },
           });
+
+          // 7b. Enqueue idempotent AI commentary job inside this same transaction when enabled.
+          // ZERO LLM calls happen here — rollback automatically discards the job.
+          if (this.commentaryOptions?.enabled) {
+            const commentaryPayload = buildCommentaryContext({
+              matchId: this.matchId,
+              ballDeliveryId: savedDelivery.id,
+              seq: safeSeq,
+              cycleNumber: ctx.cycleNumber,
+              inningsNumber: ctx.inningsNumber,
+              delivery: outcome.delivery,
+              stateBefore: ctx.inningsState,
+              stateAfter: outcome.state,
+            });
+            const enqueued = await enqueueCommentaryJobInTx(tx, commentaryPayload, {
+              maxAttempts: this.commentaryOptions.maxAttempts,
+              maxPendingBacklog: this.commentaryOptions.maxPendingBacklog,
+            });
+            if (!enqueued && Date.now() - this.lastBacklogWarnMs > 30_000) {
+              this.lastBacklogWarnMs = Date.now();
+              console.warn(
+                `[simulator] Commentary job skipped due to backlog cap (match=${this.matchId}, seq=${safeSeq}, maxPendingBacklog=${this.commentaryOptions.maxPendingBacklog})`,
+              );
+            }
+          }
 
           // 8. Persist updated active Innings aggregates.
           await tx.innings.update({
