@@ -240,24 +240,28 @@ Because Redis is not introduced until G1, single-leader coordination uses Postgr
 
 ---
 
-## 6. Frontend Architecture
+## 6. Frontend Architecture (Phase 9 Implemented)
 
-### Component & State Strategy
-- **Routing:** `react-router-dom` (approved frontend routing dependency) manages `/`, `/match/:id`, `/login`, and `/signup`.
-- **No Redux.** Two focused React Contexts:
-  - `AuthContext`: stores JWT (in memory + `localStorage` for reload persistence; XSS mitigations detailed in [`security.md`](./security.md)), decoded user profile, `login()`, `signup()`, `logout()`.
-  - `MatchContext`: holds current match snapshot (displaying a clear **Simulated Match** badge), active cycle/innings summary, bounded ring of recent balls (e.g., latest 100 in memory with "Load older" pagination via REST), commentary map keyed by `seq`, leaderboard entries, prediction status, chat messages, and WebSocket connection state (`connecting | replaying | live | reconnecting | offline`).
-- **Custom hooks**: `useMatchSocket(matchId)` wraps native `WebSocket`, tracks `lastSeq` in a ref, reconnects with exponential backoff (`500ms → 1s → 2s → 4s → max 10s` + jitter), and passes `?matchId=demo&since=<lastSeq>` on every reconnect.
+### Component Hierarchy, Routing & State Strategy
+- **Routing (`App.tsx`, `react-router-dom`):**
+  - `/` (`HomePage`) — Krikbuzz Live intro, live match cards from `GET /api/matches` (simulated label, loading/empty/error states), and compact API health check.
+  - `/matches/:id` (`LiveMatchPage`) — authoritative `ScoreboardHeader` + 6 accessible WAI-ARIA tabs (`Live`, `Scorecard`, `Predictions`, `Leaderboard`, `Fan Chat`, `Ask the Match`) with keyboard navigation (`ArrowLeft`, `ArrowRight`, `Home`, `End`) and mobile horizontal scrolling.
+  - `/login` (`LoginPage`) and `/signup` (`SignupPage`) — accessible forms, email/password validation, password visibility toggle, duplicate-submit protection, and safe relative post-login redirect (`getSafeRedirectPath`).
+  - `/profile` (`ProfilePage`, `RequireAuth`) — user identity/role, `demo` match prediction stats/rank, recent history, logout.
+  - `/admin` (`AdminPage`, `RequireAdmin`) — match/cycle/score/`lastSeq`/`simEnabled` status and authorized manual step (`POST /api/matches/:id/simulate` with `{ action: 'step' }`). Client guards are UX only; backend RBAC enforces `ADMIN`.
+  - `*` (`NotFoundPage`) — clean 404 fallback.
+- **State management (no Redux):**
+  - `AuthContext` stores the JWT **strictly in React memory** (refresh clears session) with abort/generation guards against stale auth responses.
+  - `useMatchStream(matchId)` mounts **once** above the tabs on `LiveMatchPage` — manages snapshot load with exponential backoff, native `WebSocket` (`?matchId=<id>&since=<seq>`), strict `seq` deduplication, gap recovery, future-cursor resync, early/catch-up commentary map, and non-ball invalidation counters (`leaderboardVersion`, `predictionRefreshVersion`, `chatSyncVersion`, `commentarySyncVersion`).
+- **Tab preservation & minimal requests:** Live/Predictions/Leaderboard/Chat/Ask remain mounted with CSS `hidden` so switching tabs preserves state, keeps the single WebSocket live, and triggers zero duplicate fetches. `ScorecardPanel` fetches `GET /api/matches/:id/scorecard` only when active (or on manual refresh / cycle rollover).
+- **Reusable design system (`index.css`, `components/ui.tsx`, `components/Icons.tsx`, `components/AppShell.tsx`):** Dark stadium navy (`pitch-950/900/850/800`), emerald brand accent, red live indicators, accessible inline SVG icons, distinct `DeliveryChip` tokens (`W`=red, `6`=emerald, `4`=sky, extras=amber, runs=slate, dot=muted), and `prefers-reduced-motion` support.
 
 ### Mobile-First Responsive Layout
-- **Mobile (< 768px):** Sticky compact scoreboard header (Score / Wickets / Overs / CRR / RRR / Current Over chips / WS status dot) + single scrollable pane + accessible bottom tab bar (`Live`, `Scorecard`, `Predict`, `Chat`, `Ask AI`).
-- **Tablet / Desktop (≥ 1024px):** Top scoreboard hero + 2–3 column layout: Left = Ball-by-Ball Feed (with inline async AI commentary), Center = Scorecard / Predictions / Ask AI tabs, Right = Persistent Fan Chat & Live Leaderboard rail.
-- **Admin controls:** Rendered only when `user?.role === 'ADMIN'` (purely UX convenience — enforcement is 100% server-side).
+- **Mobile (`320px–767px`):** Sticky header with accessible hamburger drawer (`Escape` closes), stacked scoreboard, horizontally scrollable tabs, horizontally scrollable scorecard/leaderboard tables, non-disruptive ball-feed reading scroll.
+- **Desktop (`1024px–1440px+`):** Multi-column `Live` view pairing the ball-by-ball feed with the **Recent Overs** summary & delivery legend rail, plus persistent header `ConnectionBadge`.
 
 ### Accessibility & UX States
-- Every async view implements explicit **Loading** (skeletons), **Empty** (e.g., "No predictions yet for this over"), and **Error** (actionable retry button) states.
-- Connection badge announces transitions via `role="status"` + `aria-live="polite"`.
-- New wicket alerts announced concisely via `aria-live="assertive"` without spamming every dot ball.
+- Skip-to-main-content link, semantic `<header>`, `<nav>`, `<main>`, `<footer>`, `<button>`, visible emerald focus rings (`.kb-focus`), `role="tablist" / "tab" / "tabpanel"` with roving `tabIndex`, `aria-live="polite"` used sparingly for connection/cycle/form feedback (never spamming every delivery), explicit loading/empty/error/retry states, and zero untrusted HTML rendering.
 
 ---
 

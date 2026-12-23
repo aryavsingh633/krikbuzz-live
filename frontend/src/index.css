@@ -1,1 +1,85 @@
 @import "tailwindcss";
+
+@theme {
+  --color-pitch-950: #070d18;
+  --color-pitch-900: #0d1626;
+  --color-pitch-850: #121e33;
+  --color-pitch-800: #1a2740;
+  --color-pitch-700: #273754;
+  --color-brand-400: #34d399;
+  --color-brand-500: #10b981;
+  --color-brand-600: #059669;
+  --color-live-500: #ef4444;
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+    background-color: var(--color-pitch-950);
+    color: #f1f5f9;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    min-height: 100vh;
+    background-color: var(--color-pitch-950);
+    color: #f1f5f9;
+    font-family:
+      ui-sans-serif,
+      system-ui,
+      -apple-system,
+      BlinkMacSystemFont,
+      "Segoe UI",
+      Roboto,
+      "Helvetica Neue",
+      Arial,
+      sans-serif;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+.kb-card {
+  border-radius: 0.875rem;
+  border: 1px solid rgb(39 55 84 / 0.8);
+  background-color: rgb(13 22 38 / 0.92);
+}
+
+.kb-card-muted {
+  border-radius: 0.75rem;
+  border: 1px solid rgb(30 41 59 / 0.9);
+  background-color: rgb(7 13 24 / 0.72);
+}
+
+.kb-focus:focus-visible {
+  outline: 2px solid #34d399;
+  outline-offset: 2px;
+}
+
+.kb-scrollbar-subtle {
+  scrollbar-width: thin;
+  scrollbar-color: #273754 transparent;
+}
+.kb-scrollbar-subtle::-webkit-scrollbar {
+  height: 6px;
+  width: 6px;
+}
+.kb-scrollbar-subtle::-webkit-scrollbar-track {
+  background: transparent;
+}
+.kb-scrollbar-subtle::-webkit-scrollbar-thumb {
+  background-color: #273754;
+  border-radius: 9999px;
+}

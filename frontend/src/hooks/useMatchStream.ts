@@ -389,8 +389,13 @@ export function useMatchStream({
               wickets: msg.score.wickets,
               overs: msg.score.overs,
               legalBalls: msg.score.legalBalls,
+              remainingLegalBalls: Math.max(0, prev.maxOvers * 6 - msg.score.legalBalls),
               runRate: msg.score.runRate,
               target: !cycleChanged && !inningsChanged ? (prevInn?.target ?? null) : null,
+              runsRequired:
+                !cycleChanged && !inningsChanged && prevInn?.target != null
+                  ? Math.max(0, prevInn.target - msg.score.runs)
+                  : null,
               requiredRunRate:
                 !cycleChanged && !inningsChanged ? (prevInn?.requiredRunRate ?? null) : null,
               isFreeHit: false,

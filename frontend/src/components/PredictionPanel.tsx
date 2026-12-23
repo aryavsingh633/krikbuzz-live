@@ -57,7 +57,7 @@ export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: Predic
     reqIdRef.current = reqId;
     setLoading(true);
     try {
-      const result = await fetchMyPredictionsRequest(matchId, token, fetch, controller.signal);
+      const result = await fetchMyPredictionsRequest(matchId, token, undefined, controller.signal);
       if (shouldAcceptRequest(reqId, reqIdRef.current)) {
         const nextEligibleKey = getEligibleKey(result.eligible);
         // When the eligible window advances (e.g. Over 2 -> Over 3), reset the prior window's
@@ -154,25 +154,30 @@ export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: Predic
   return (
     <section
       aria-labelledby="prediction-heading"
-      className="rounded-xl border border-slate-800 bg-slate-900/80 p-5 sm:p-6"
+      className="kb-card p-5 sm:p-6"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 id="prediction-heading" className="text-sm font-semibold text-slate-200">
-          Predict Upcoming Over
-        </h2>
-        <span className="text-xs text-slate-400">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-pitch-800/90 pb-3">
+        <div>
+          <h2 id="prediction-heading" className="text-sm font-semibold tracking-wide text-slate-100">
+            Predict Upcoming Over
+          </h2>
+          <p className="mt-0.5 text-xs text-slate-400">
+            Locks automatically when the first delivery (including wide/no-ball) is bowled
+          </p>
+        </div>
+        <span className="rounded-full border border-pitch-700 bg-pitch-950 px-2.5 py-1 text-[11px] font-medium text-slate-300">
           Exact: 10 pts · Adjacent: 3 pts · Else: 0 pts
         </span>
       </div>
 
       {!isAuthenticated ? (
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/60 p-4">
+        <div className="kb-card-muted mt-4 flex flex-wrap items-center justify-between gap-3 p-4">
           <p className="text-sm text-slate-300">
             Sign in to predict total runs in the upcoming over and climb the leaderboard.
           </p>
           <Link
             to="/login"
-            className="rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-emerald-400"
+            className="kb-focus rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
           >
             Sign in
           </Link>
@@ -191,7 +196,7 @@ export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: Predic
                     {data.eligible.over}
                   </strong>
                 </span>
-                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-medium text-emerald-300">
+                <span className="rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-0.5 font-semibold text-emerald-300">
                   {data.existingForEligible ? 'Submitted' : 'Open'}
                 </span>
               </div>
@@ -218,8 +223,8 @@ export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: Predic
                         aria-pressed={active}
                         className={
                           active
-                            ? 'rounded-lg border border-emerald-400 bg-emerald-500/20 px-4 py-2 text-sm font-semibold text-emerald-200 focus-visible:outline-2 focus-visible:outline-emerald-400'
-                            : 'rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-sm font-medium text-slate-200 hover:bg-slate-700 focus-visible:outline-2 focus-visible:outline-emerald-400'
+                            ? 'kb-focus rounded-lg border border-emerald-400 bg-emerald-500/20 px-4 py-2.5 text-sm font-semibold text-emerald-200'
+                            : 'kb-focus rounded-lg border border-pitch-700 bg-pitch-850 px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-pitch-800'
                         }
                       >
                         {bucket} runs
@@ -230,7 +235,7 @@ export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: Predic
                     type="button"
                     onClick={() => void handleSubmit()}
                     disabled={submitting}
-                    className="ml-auto rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
+                    className="kb-focus ml-auto rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     {submitting ? 'Submitting…' : 'Submit Prediction'}
                   </button>
@@ -238,7 +243,7 @@ export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: Predic
               )}
             </div>
           ) : (
-            <p className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-sm text-slate-400">
+            <p className="kb-card-muted p-3 text-sm text-slate-400">
               No upcoming over is currently open in this cycle. Next cycle opens automatically.
             </p>
           )}
@@ -248,7 +253,7 @@ export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: Predic
               role="status"
               aria-live="polite"
               className={
-                message.kind === 'ok' ? 'text-xs text-emerald-300' : 'text-xs text-rose-300'
+                message.kind === 'ok' ? 'text-xs text-emerald-300' : 'text-xs text-red-300'
               }
             >
               {message.text}
@@ -257,13 +262,13 @@ export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: Predic
 
           {data && data.predictions.length > 0 && (
             <div>
-              <h3 className="text-xs font-medium uppercase tracking-wide text-slate-400">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
                 Your Recent Predictions
               </h3>
-              <ul className="mt-2 divide-y divide-slate-800 text-xs">
-                {data.predictions.slice(0, 5).map((p) => (
-                  <li key={p.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
-                    <span className="text-slate-300">
+              <ul className="mt-2 divide-y divide-pitch-800/80 text-xs">
+                {data.predictions.slice(0, 8).map((p) => (
+                  <li key={p.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                    <span className="text-slate-300 tabular-nums">
                       C#{p.cycleNumber} · Inn {p.innings} · Over {p.over} — picked{' '}
                       <strong className="text-white">{p.bucket}</strong>
                       {p.actualBucket ? ` (actual ${p.actualBucket}, ${p.actualRuns ?? 0}r)` : ''}

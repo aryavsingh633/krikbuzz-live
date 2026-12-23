@@ -4,10 +4,12 @@ export interface MatchSummaryDto {
   id: string;
   title: string;
   isSimulated: boolean;
+  simEnabled: boolean;
   status: 'LIVE' | 'COMPLETED';
   lastSeq: number;
   cycleNumber: number;
   maxOvers: number;
+  resultSummary: string | null;
   teamA: { code: string; name: string };
   teamB: { code: string; name: string };
   currentInnings: {
@@ -18,11 +20,83 @@ export interface MatchSummaryDto {
     wickets: number;
     overs: string;
     legalBalls: number;
+    remainingLegalBalls: number;
     runRate: number | null;
     target: number | null;
+    runsRequired: number | null;
     requiredRunRate: number | null;
     isFreeHit: boolean;
   } | null;
+}
+
+export interface ScorecardBatterDto {
+  playerId: string;
+  name: string;
+  battingOrder: number;
+  runs: number;
+  balls: number;
+  fours: number;
+  sixes: number;
+  strikeRate: number | null;
+  isOut: boolean;
+  dismissal: string;
+}
+
+export interface ScorecardBowlerDto {
+  playerId: string;
+  name: string;
+  overs: string;
+  legalBalls: number;
+  maidens: number;
+  runsConceded: number;
+  wickets: number;
+  economy: number | null;
+}
+
+export interface ScorecardFallOfWicketDto {
+  wicketNumber: number;
+  scoreRuns: number;
+  overs: string;
+  batterName: string;
+  dismissal: string;
+}
+
+export interface ScorecardInningsDto {
+  inningsNumber: number;
+  status: 'LIVE' | 'COMPLETED';
+  battingTeam: { code: string; name: string };
+  bowlingTeam: { code: string; name: string };
+  runs: number;
+  wickets: number;
+  overs: string;
+  legalBalls: number;
+  remainingLegalBalls: number;
+  runRate: number | null;
+  target: number | null;
+  runsRequired: number | null;
+  requiredRunRate: number | null;
+  extras: {
+    total: number;
+    wides: number;
+    noBalls: number;
+    byes: number;
+    legByes: number;
+  };
+  batting: ScorecardBatterDto[];
+  bowling: ScorecardBowlerDto[];
+  fallOfWickets: ScorecardFallOfWicketDto[];
+}
+
+export interface MatchScorecardDto {
+  matchId: string;
+  title: string;
+  isSimulated: boolean;
+  cycleNumber: number;
+  cycleStatus: 'LIVE' | 'COMPLETED';
+  maxOvers: number;
+  lastSeq: number;
+  resultSummary: string | null;
+  innings: ScorecardInningsDto[];
 }
 
 export interface BallDto {

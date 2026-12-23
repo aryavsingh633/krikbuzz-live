@@ -3,6 +3,7 @@ import {
   calculateRequiredRunRate,
   formatOvers,
   getRemainingLegalBalls,
+  getRunsRequiredToWin,
   roundRate,
   toSafeSeqNumber,
 } from '../scoring/index.js';
@@ -96,6 +97,10 @@ export function formatInningsSummary(params: {
   isFreeHit: boolean;
 }) {
   const remaining = getRemainingLegalBalls(params.legalBalls, params.maxOvers);
+  const runsRequired =
+    params.inningsNumber === 2
+      ? getRunsRequiredToWin(params.totalRuns, params.targetRuns)
+      : null;
   return {
     inningsNumber: params.inningsNumber,
     battingTeam: params.battingTeamCode,
@@ -104,8 +109,10 @@ export function formatInningsSummary(params: {
     wickets: params.wickets,
     overs: formatOvers(params.legalBalls),
     legalBalls: params.legalBalls,
+    remainingLegalBalls: remaining,
     runRate: roundRate(calculateCurrentRunRate(params.totalRuns, params.legalBalls)),
     target: params.targetRuns,
+    runsRequired,
     requiredRunRate:
       params.inningsNumber === 2
         ? roundRate(calculateRequiredRunRate(params.totalRuns, params.targetRuns, remaining))

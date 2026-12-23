@@ -79,6 +79,9 @@ export function formatPointsLabel(status: PredictionRecord['status'], points: nu
   return `${points ?? 0} pts`;
 }
 
+// Wrapper ensures globalThis.fetch is never invoked with an invalid `this` receiver in browsers.
+const defaultFetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
+
 export async function submitPredictionRequest(
   matchId: string,
   token: string,
@@ -88,10 +91,11 @@ export async function submitPredictionRequest(
     bucket: PredictionBucket;
     expectedCycleNumber?: number;
   },
-  fetchFn: typeof fetch = fetch,
+  fetchFn: typeof fetch = defaultFetch,
   signal?: AbortSignal,
 ): Promise<PredictionRecord> {
-  const res = await fetchFn(`/api/matches/${encodeURIComponent(matchId)}/predictions`, {
+  const runFetch = fetchFn;
+  const res = await runFetch(`/api/matches/${encodeURIComponent(matchId)}/predictions`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -116,10 +120,11 @@ export async function submitPredictionRequest(
 export async function fetchMyPredictionsRequest(
   matchId: string,
   token: string,
-  fetchFn: typeof fetch = fetch,
+  fetchFn: typeof fetch = defaultFetch,
   signal?: AbortSignal,
 ): Promise<MyPredictionsResponse> {
-  const res = await fetchFn(`/api/matches/${encodeURIComponent(matchId)}/predictions/me?limit=10`, {
+  const runFetch = fetchFn;
+  const res = await runFetch(`/api/matches/${encodeURIComponent(matchId)}/predictions/me?limit=10`, {
     headers: { Authorization: `Bearer ${token}` },
     cache: 'no-store',
     signal,
@@ -140,10 +145,11 @@ export async function fetchMyPredictionsRequest(
 export async function fetchLeaderboardRequest(
   matchId: string,
   scope: LeaderboardScope,
-  fetchFn: typeof fetch = fetch,
+  fetchFn: typeof fetch = defaultFetch,
   signal?: AbortSignal,
 ): Promise<LeaderboardResponse> {
-  const res = await fetchFn(
+  const runFetch = fetchFn;
+  const res = await runFetch(
     `/api/matches/${encodeURIComponent(matchId)}/leaderboard?scope=${scope}&limit=50`,
     { cache: 'no-store', signal },
   );

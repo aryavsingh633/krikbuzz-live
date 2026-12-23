@@ -13,6 +13,12 @@ export function createMatchesController(matchesService: MatchesService) {
       res.status(200).json({ matches });
     },
 
+    async getScorecard(req: Request, res: Response): Promise<void> {
+      const matchId = validateMatchIdParam(req.params.id);
+      const scorecard = await matchesService.getScorecard(matchId);
+      res.status(200).json(scorecard);
+    },
+
     async getBalls(req: Request, res: Response): Promise<void> {
       const matchId = validateMatchIdParam(req.params.id);
       const since = validateSinceQuery(req.query.since);

@@ -488,13 +488,17 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
   return (
     <section
       aria-labelledby="chat-heading"
-      className="rounded-xl border border-slate-800 bg-slate-900/80 p-5 sm:p-6"
+      className="kb-card p-5 sm:p-6"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 id="chat-heading" className="text-sm font-semibold text-slate-200">
-          Fan Chat
-        </h2>
-        <span className="text-xs text-slate-400">AI-moderated · Max 5 msgs / 10s</span>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-pitch-800/90 pb-3">
+        <div>
+          <h2 id="chat-heading" className="text-sm font-semibold tracking-wide text-slate-100">
+            Fan Chat
+          </h2>
+          <p className="mt-0.5 text-xs text-slate-400">
+            AI-moderated live discussion · Max 5 messages / 10s
+          </p>
+        </div>
       </div>
 
       {hasMore && (

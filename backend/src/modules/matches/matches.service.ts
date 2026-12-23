@@ -2,7 +2,17 @@ import { once } from 'node:events';
 import type { Response } from 'express';
 import type { PrismaClient } from '../../generated/prisma/client.js';
 import { AppError } from '../../utils/errors.js';
-import { toSafeSeqNumber } from '../scoring/index.js';
+import {
+  calculateCurrentRunRate,
+  calculateEconomyRate,
+  calculateRequiredRunRate,
+  calculateStrikeRate,
+  formatOvers,
+  getRemainingLegalBalls,
+  getRunsRequiredToWin,
+  roundRate,
+  toSafeSeqNumber,
+} from '../scoring/index.js';
 import {
   MatchNotFoundError,
   type SimulatorService,
@@ -12,7 +22,15 @@ import {
   serializeBallRow,
   type BallQueryRow,
 } from './matches.serialization.js';
-import type { BallDto, MatchSummaryDto } from './matches.types.js';
+import type {
+  BallDto,
+  MatchScorecardDto,
+  MatchSummaryDto,
+  ScorecardBatterDto,
+  ScorecardBowlerDto,
+  ScorecardFallOfWicketDto,
+  ScorecardInningsDto,
+} from './matches.types.js';
 
 const BALL_BATCH_SIZE = 1_000;
 
@@ -20,6 +38,7 @@ interface MatchSummarySqlRow {
   id: string;
   title: string;
   is_simulated: boolean;
+  sim_enabled: boolean;
   last_seq: bigint;
   max_overs: number;
   team_a_code: string;
@@ -28,6 +47,7 @@ interface MatchSummarySqlRow {
   team_b_name: string;
   cycle_status: 'LIVE' | 'COMPLETED' | null;
   cycle_number: number | null;
+  result_summary: string | null;
   innings_number: number | null;
   batting_team_code: string | null;
   bowling_team_code: string | null;
@@ -36,6 +56,85 @@ interface MatchSummarySqlRow {
   legal_balls: number | null;
   target_runs: number | null;
   is_free_hit: boolean | null;
+}
+
+interface ScorecardMatchRow {
+  id: string;
+  title: string;
+  is_simulated: boolean;
+  max_overs: number;
+  last_seq: bigint;
+  cycle_id: string | null;
+  cycle_number: number | null;
+  cycle_status: 'LIVE' | 'COMPLETED' | null;
+  result_summary: string | null;
+}
+
+interface ScorecardInningsSqlRow {
+  id: string;
+  innings_number: number;
+  status: 'LIVE' | 'COMPLETED';
+  total_runs: number;
+  wickets: number;
+  legal_balls: number;
+  target_runs: number | null;
+  extras_total: number;
+  wides: number;
+  no_balls: number;
+  byes: number;
+  leg_byes: number;
+  batting_team_code: string;
+  batting_team_name: string;
+  bowling_team_code: string;
+  bowling_team_name: string;
+}
+
+interface ScorecardDeliverySqlRow {
+  innings_id: string;
+  over_number: number;
+  is_legal: boolean;
+  batter_id: string;
+  batter_name: string;
+  batter_order: number;
+  non_striker_id: string;
+  non_striker_name: string;
+  non_striker_order: number;
+  bowler_id: string;
+  bowler_name: string;
+  batting_runs: number;
+  extra_type: BallDto['extraType'];
+  wide_runs: number;
+  no_ball_runs: number;
+  is_wicket: boolean;
+  wicket_type: BallDto['wicketType'];
+  dismissed_player_id: string | null;
+  dismissed_player_name: string | null;
+  score_runs_after: number;
+  score_wickets_after: number;
+  legal_balls_after: number;
+}
+
+/**
+ * Formats authoritative dismissal text from persisted wicket_type + bowler name only.
+ * Never fabricates unrecorded fielder names.
+ */
+function formatDismissal(wicketType: BallDto['wicketType'], bowlerName: string): string {
+  switch (wicketType) {
+    case 'BOWLED':
+      return `b ${bowlerName}`;
+    case 'CAUGHT':
+      return `caught (b ${bowlerName})`;
+    case 'LBW':
+      return `lbw b ${bowlerName}`;
+    case 'STUMPED':
+      return `stumped (b ${bowlerName})`;
+    case 'HIT_WICKET':
+      return `hit wicket b ${bowlerName}`;
+    case 'RUN_OUT':
+      return 'run out';
+    default:
+      return 'out';
+  }
 }
 
 interface BallSqlRow {
@@ -169,6 +268,7 @@ export async function fetchBallBatch(
 
 export interface MatchesService {
   listMatches(): Promise<MatchSummaryDto[]>;
+  getScorecard(matchId: string): Promise<MatchScorecardDto>;
   getBallsSince(matchId: string, since: bigint): Promise<BallDto[]>;
   streamBallsSince(matchId: string, since: bigint, res: Response): Promise<void>;
   simulateStep(matchId: string): Promise<{
@@ -195,6 +295,7 @@ export function createMatchesService(
           m.id,
           m.title,
           m.is_simulated,
+          m.sim_enabled,
           m.last_seq,
           m.max_overs,
           ta.code AS team_a_code,
@@ -203,6 +304,7 @@ export function createMatchesService(
           tb.name AS team_b_name,
           mc.status AS cycle_status,
           mc.cycle_number,
+          mc.result_summary,
           i.innings_number,
           bat.code AS batting_team_code,
           bowl.code AS bowling_team_code,
@@ -227,10 +329,12 @@ export function createMatchesService(
         id: row.id,
         title: row.title,
         isSimulated: row.is_simulated,
+        simEnabled: row.sim_enabled,
         status: row.cycle_status ?? 'LIVE',
         lastSeq: toSafeSeqNumber(row.last_seq),
         cycleNumber: row.cycle_number ?? 1,
         maxOvers: row.max_overs,
+        resultSummary: row.result_summary,
         teamA: { code: row.team_a_code, name: row.team_a_name },
         teamB: { code: row.team_b_code, name: row.team_b_name },
         currentInnings:
@@ -253,6 +357,308 @@ export function createMatchesService(
               })
             : null,
       }));
+    },
+
+    /**
+     * Returns an authoritative read-only batting, bowling, extras, and fall-of-wickets scorecard
+     * for the active match cycle inside one REPEATABLE READ READ ONLY snapshot.
+     * Reuses canonical scoring helpers without mutating state or introducing duplicate rules.
+     */
+    async getScorecard(matchId: string): Promise<MatchScorecardDto> {
+      const result = await prisma.$transaction(
+        async (tx) => {
+          const matchRows = await tx.$queryRaw<ScorecardMatchRow[]>`
+            SELECT
+              m.id,
+              m.title,
+              m.is_simulated,
+              m.max_overs,
+              m.last_seq,
+              mc.id AS cycle_id,
+              mc.cycle_number,
+              mc.status AS cycle_status,
+              mc.result_summary
+            FROM matches m
+            LEFT JOIN match_cycles mc ON mc.id = m.current_cycle_id
+            WHERE m.id = ${matchId}
+            LIMIT 1
+          `;
+          const match = matchRows[0];
+          if (!match) return null;
+
+          if (!match.cycle_id) {
+            return {
+              matchId: match.id,
+              title: match.title,
+              isSimulated: match.is_simulated,
+              cycleNumber: match.cycle_number ?? 1,
+              cycleStatus: match.cycle_status ?? 'LIVE',
+              maxOvers: match.max_overs,
+              lastSeq: toSafeSeqNumber(match.last_seq),
+              resultSummary: match.result_summary,
+              innings: [],
+            };
+          }
+
+          const inningsRows = await tx.$queryRaw<ScorecardInningsSqlRow[]>`
+            SELECT
+              i.id,
+              i.innings_number,
+              i.status,
+              i.total_runs,
+              i.wickets,
+              i.legal_balls,
+              i.target_runs,
+              i.extras_total,
+              i.wides,
+              i.no_balls,
+              i.byes,
+              i.leg_byes,
+              bt.code AS batting_team_code,
+              bt.name AS batting_team_name,
+              bwt.code AS bowling_team_code,
+              bwt.name AS bowling_team_name
+            FROM innings i
+            JOIN teams bt ON bt.id = i.batting_team_id
+            JOIN teams bwt ON bwt.id = i.bowling_team_id
+            WHERE i.match_cycle_id = ${match.cycle_id}::uuid
+            ORDER BY i.innings_number ASC
+          `;
+
+          const deliveries = await tx.$queryRaw<ScorecardDeliverySqlRow[]>`
+            SELECT
+              b.innings_id,
+              b.over_number,
+              b.is_legal,
+              b.batter_id,
+              bat.name AS batter_name,
+              bat.batting_order AS batter_order,
+              b.non_striker_id,
+              ns.name AS non_striker_name,
+              ns.batting_order AS non_striker_order,
+              b.bowler_id,
+              bowl.name AS bowler_name,
+              b.batting_runs,
+              b.extra_type,
+              b.wide_runs,
+              b.no_ball_runs,
+              b.is_wicket,
+              b.wicket_type,
+              b.dismissed_player_id,
+              dp.name AS dismissed_player_name,
+              b.score_runs_after,
+              b.score_wickets_after,
+              b.legal_balls_after
+            FROM ball_deliveries b
+            JOIN players bat ON bat.id = b.batter_id
+            JOIN players ns ON ns.id = b.non_striker_id
+            JOIN players bowl ON bowl.id = b.bowler_id
+            LEFT JOIN players dp ON dp.id = b.dismissed_player_id
+            WHERE b.match_cycle_id = ${match.cycle_id}::uuid
+            ORDER BY b.seq ASC
+          `;
+
+          const deliveriesByInnings = new Map<string, ScorecardDeliverySqlRow[]>();
+          for (const d of deliveries) {
+            const list = deliveriesByInnings.get(d.innings_id);
+            if (list) list.push(d);
+            else deliveriesByInnings.set(d.innings_id, [d]);
+          }
+
+          const inningsDtos: ScorecardInningsDto[] = inningsRows.map((inn) => {
+            const balls = deliveriesByInnings.get(inn.id) ?? [];
+            const batterMap = new Map<
+              string,
+              {
+                playerId: string;
+                name: string;
+                battingOrder: number;
+                runs: number;
+                balls: number;
+                fours: number;
+                sixes: number;
+                isOut: boolean;
+                dismissal: string;
+                firstSeenIdx: number;
+              }
+            >();
+            const bowlerMap = new Map<
+              string,
+              {
+                playerId: string;
+                name: string;
+                legalBalls: number;
+                runsConceded: number;
+                wickets: number;
+                overTotals: Map<number, { legal: number; conceded: number }>;
+                firstSeenIdx: number;
+              }
+            >();
+            const fallOfWickets: ScorecardFallOfWicketDto[] = [];
+
+            const ensureBatter = (
+              playerId: string,
+              name: string,
+              battingOrder: number,
+              idx: number,
+            ) => {
+              let row = batterMap.get(playerId);
+              if (!row) {
+                row = {
+                  playerId,
+                  name,
+                  battingOrder,
+                  runs: 0,
+                  balls: 0,
+                  fours: 0,
+                  sixes: 0,
+                  isOut: false,
+                  dismissal: 'not out',
+                  firstSeenIdx: idx,
+                };
+                batterMap.set(playerId, row);
+              }
+              return row;
+            };
+
+            balls.forEach((d, idx) => {
+              const batter = ensureBatter(d.batter_id, d.batter_name, d.batter_order, idx);
+              ensureBatter(d.non_striker_id, d.non_striker_name, d.non_striker_order, idx + 0.5);
+
+              batter.runs += d.batting_runs;
+              // Wides do NOT count as balls faced; legal balls and no-balls DO.
+              if (d.extra_type !== 'WIDE') batter.balls += 1;
+              if (d.batting_runs === 4) batter.fours += 1;
+              if (d.batting_runs === 6) batter.sixes += 1;
+
+              let bowler = bowlerMap.get(d.bowler_id);
+              if (!bowler) {
+                bowler = {
+                  playerId: d.bowler_id,
+                  name: d.bowler_name,
+                  legalBalls: 0,
+                  runsConceded: 0,
+                  wickets: 0,
+                  overTotals: new Map(),
+                  firstSeenIdx: idx,
+                };
+                bowlerMap.set(d.bowler_id, bowler);
+              }
+              const conceded = d.batting_runs + d.wide_runs + d.no_ball_runs;
+              bowler.runsConceded += conceded;
+              if (d.is_legal) bowler.legalBalls += 1;
+              if (d.is_wicket && d.wicket_type !== 'RUN_OUT') bowler.wickets += 1;
+              const ov = bowler.overTotals.get(d.over_number) ?? { legal: 0, conceded: 0 };
+              if (d.is_legal) ov.legal += 1;
+              ov.conceded += conceded;
+              bowler.overTotals.set(d.over_number, ov);
+
+              if (d.is_wicket && d.dismissed_player_id) {
+                const dismissal = formatDismissal(d.wicket_type, d.bowler_name);
+                const dismissed = batterMap.get(d.dismissed_player_id);
+                if (dismissed) {
+                  dismissed.isOut = true;
+                  dismissed.dismissal = dismissal;
+                }
+                fallOfWickets.push({
+                  wicketNumber: d.score_wickets_after,
+                  scoreRuns: d.score_runs_after,
+                  overs: formatOvers(d.legal_balls_after),
+                  batterName: d.dismissed_player_name ?? 'Unknown',
+                  dismissal,
+                });
+              }
+            });
+
+            const batting: ScorecardBatterDto[] = [...batterMap.values()]
+              .sort((a, b) => a.battingOrder - b.battingOrder || a.firstSeenIdx - b.firstSeenIdx)
+              .map((b) => ({
+                playerId: b.playerId,
+                name: b.name,
+                battingOrder: b.battingOrder,
+                runs: b.runs,
+                balls: b.balls,
+                fours: b.fours,
+                sixes: b.sixes,
+                strikeRate: roundRate(calculateStrikeRate(b.runs, b.balls)),
+                isOut: b.isOut,
+                dismissal: b.dismissal,
+              }));
+
+            const bowling: ScorecardBowlerDto[] = [...bowlerMap.values()]
+              .sort((a, b) => a.firstSeenIdx - b.firstSeenIdx)
+              .map((bw) => {
+                let maidens = 0;
+                for (const ov of bw.overTotals.values()) {
+                  if (ov.legal === 6 && ov.conceded === 0) maidens += 1;
+                }
+                return {
+                  playerId: bw.playerId,
+                  name: bw.name,
+                  overs: formatOvers(bw.legalBalls),
+                  legalBalls: bw.legalBalls,
+                  maidens,
+                  runsConceded: bw.runsConceded,
+                  wickets: bw.wickets,
+                  economy: roundRate(calculateEconomyRate(bw.runsConceded, bw.legalBalls)),
+                };
+              });
+
+            const remaining = getRemainingLegalBalls(inn.legal_balls, match.max_overs);
+            const runsRequired =
+              inn.innings_number === 2
+                ? getRunsRequiredToWin(inn.total_runs, inn.target_runs)
+                : null;
+
+            return {
+              inningsNumber: inn.innings_number,
+              status: inn.status,
+              battingTeam: { code: inn.batting_team_code, name: inn.batting_team_name },
+              bowlingTeam: { code: inn.bowling_team_code, name: inn.bowling_team_name },
+              runs: inn.total_runs,
+              wickets: inn.wickets,
+              overs: formatOvers(inn.legal_balls),
+              legalBalls: inn.legal_balls,
+              remainingLegalBalls: remaining,
+              runRate: roundRate(calculateCurrentRunRate(inn.total_runs, inn.legal_balls)),
+              target: inn.target_runs,
+              runsRequired,
+              requiredRunRate:
+                inn.innings_number === 2
+                  ? roundRate(calculateRequiredRunRate(inn.total_runs, inn.target_runs, remaining))
+                  : null,
+              extras: {
+                total: inn.extras_total,
+                wides: inn.wides,
+                noBalls: inn.no_balls,
+                byes: inn.byes,
+                legByes: inn.leg_byes,
+              },
+              batting,
+              bowling,
+              fallOfWickets,
+            };
+          });
+
+          return {
+            matchId: match.id,
+            title: match.title,
+            isSimulated: match.is_simulated,
+            cycleNumber: match.cycle_number ?? 1,
+            cycleStatus: match.cycle_status ?? 'LIVE',
+            maxOvers: match.max_overs,
+            lastSeq: toSafeSeqNumber(match.last_seq),
+            resultSummary: match.result_summary,
+            innings: inningsDtos,
+          };
+        },
+        { isolationLevel: 'RepeatableRead' },
+      );
+
+      if (!result) {
+        throw new AppError(404, `Match "${matchId}" not found`, 'MATCH_NOT_FOUND');
+      }
+      return result;
     },
 
     /**

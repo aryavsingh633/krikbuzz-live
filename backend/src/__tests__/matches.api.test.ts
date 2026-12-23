@@ -144,8 +144,53 @@ describe('matches & admin simulate APIs (krikbuzz_test)', () => {
     const found = matchesBody.matches.find((m) => m.id === matchId);
     expect(found).toBeDefined();
     expect(found!.isSimulated).toBe(true);
+    expect(found!.simEnabled).toBe(true);
     expect(found!.lastSeq).toBe(3);
     expect(found!.ownerId).toBeUndefined(); // Never leak internal lease state
+
+    const scorecardRes = await fetch(`${baseUrl}/api/matches/${matchId}/scorecard`);
+    expect(scorecardRes.status).toBe(200);
+    const scorecard = (await scorecardRes.json()) as {
+      matchId: string;
+      cycleNumber: number;
+      lastSeq: number;
+      innings: Array<{
+        inningsNumber: number;
+        runs: number;
+        wickets: number;
+        overs: string;
+        legalBalls: number;
+        remainingLegalBalls: number;
+        extras: { total: number; wides: number; noBalls: number; byes: number; legByes: number };
+        batting: Array<{ name: string; runs: number; balls: number; dismissal: string }>;
+        bowling: Array<{ name: string; overs: string; runsConceded: number; wickets: number }>;
+        fallOfWickets: Array<{ wicketNumber: number; scoreRuns: number; batterName: string }>;
+      }>;
+    };
+    expect(scorecard.matchId).toBe(matchId);
+    expect(scorecard.lastSeq).toBe(3);
+    expect(scorecard.innings).toHaveLength(1);
+    const inn1 = scorecard.innings[0]!;
+    const currentInnings = found!.currentInnings as {
+      runs: number;
+      wickets: number;
+      legalBalls: number;
+      remainingLegalBalls: number;
+    };
+    expect(inn1.runs).toBe(currentInnings.runs);
+    expect(inn1.wickets).toBe(currentInnings.wickets);
+    expect(inn1.legalBalls).toBe(currentInnings.legalBalls);
+    expect(inn1.remainingLegalBalls).toBe(currentInnings.remainingLegalBalls);
+    expect(inn1.batting.length).toBeGreaterThanOrEqual(2);
+    expect(inn1.bowling.length).toBeGreaterThanOrEqual(1);
+    expect(inn1.fallOfWickets).toHaveLength(inn1.wickets);
+    expect(
+      inn1.extras.wides + inn1.extras.noBalls + inn1.extras.byes + inn1.extras.legByes,
+    ).toBe(inn1.extras.total);
+    expect(
+      inn1.batting.reduce((sum, b) => sum + b.runs, 0) + inn1.extras.total,
+    ).toBe(inn1.runs);
+    expect((await fetch(`${baseUrl}/api/matches/missing-match/scorecard`)).status).toBe(404);
 
     const allRes = await fetch(`${baseUrl}/api/matches/${matchId}/balls?since=0`);
     expect(allRes.status).toBe(200);

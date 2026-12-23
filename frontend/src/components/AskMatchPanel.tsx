@@ -132,13 +132,17 @@ export function AskMatchPanel({ matchId }: AskMatchPanelProps) {
   return (
     <section
       aria-labelledby="ask-heading"
-      className="rounded-xl border border-slate-800 bg-slate-900/80 p-5 sm:p-6"
+      className="kb-card p-5 sm:p-6"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 id="ask-heading" className="text-sm font-semibold text-slate-200">
-          Ask the Match
-        </h2>
-        <span className="text-xs text-slate-400">Grounded in verified DB stats</span>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-pitch-800/90 pb-3">
+        <div>
+          <h2 id="ask-heading" className="text-sm font-semibold tracking-wide text-slate-100">
+            Ask the Match
+          </h2>
+          <p className="mt-0.5 text-xs text-slate-400">
+            Answers grounded strictly in verified PostgreSQL match statistics
+          </p>
+        </div>
       </div>
 
       <div className="mt-3 flex flex-wrap gap-1.5" aria-label="Suggested questions">

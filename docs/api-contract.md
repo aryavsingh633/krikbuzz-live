@@ -303,8 +303,8 @@
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| `GET` | `/api/auth/me` | Bearer | Restore current user session on frontend reload |
-| `GET` | `/api/matches/:id` | Public | Full match snapshot: teams, current cycle, both innings summaries, batting/bowling scorecards, current over chips |
+| `GET` | `/api/auth/me` | Bearer | Restore/refresh current user profile |
+| `GET` | `/api/matches/:id/scorecard` | Public | *(Phase 9)* Read-only active-cycle batting, bowling, extras breakdown, and fall-of-wickets scorecard computed inside one `RepeatableRead` snapshot using canonical `scoring/` helpers. (`GET /api/matches` also includes additive `simEnabled`, `resultSummary`, `remainingLegalBalls`, and `runsRequired` fields.) |
 | `GET` | `/api/matches/:id/chat?limit=50` | Public | Load recent approved chat messages on initial page open |
 | `GET` | `/api/matches/:id/predictions/me` | Bearer | Show the signed-in fan's pending & settled predictions for the current cycle |
 | `GET` | `/api/health/ready` | Public | Readiness check verifying PostgreSQL connectivity (for Docker/ops) |

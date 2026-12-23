@@ -13,7 +13,7 @@
 | **6** | Predictions & Live Leaderboard (M4) | Mandatory — **Complete** | 4, 5 | Prisma tx + constraints, WS events |
 | **7** | Fan Chat & AI Moderation (M5) | Mandatory — **Complete** | 2, 5 | In-memory limiter, OpenRouter `fetch`, WS |
 | **8** | Async AI Commentary & Ask the Match (M6) | Mandatory — **Complete** | 4, 5 | `ai_jobs` (`SKIP LOCKED`), Groq/OpenRouter `fetch` |
-| **9** | Complete Responsive Frontend & Integration (M7) | Mandatory | 2, 5, 6, 7, 8 | React, Vite, React Router DOM, Tailwind, Context API, native `ws` |
+| **9** | Complete Responsive Frontend & Integration (M7) | Mandatory — **Implemented (Pending Review)** | 2, 5, 6, 7, 8 | React, Vite, React Router DOM, Tailwind, Context API, native `ws` |
 | **10** | Testing, Security & Performance Verification | Mandatory | 9 | Vitest, `fetch`, 50-client WS load script |
 | **11** | AWS EC2 Deployment | Mandatory | 10 | Ubuntu, Docker Compose, Nginx, Let's Encrypt |
 | **12** | Good-to-Have Features (G1, G2) | Optional | 11 | Redis pub/sub, `innings_summaries` |

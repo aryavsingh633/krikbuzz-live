@@ -4,10 +4,12 @@ export interface MatchSummary {
   id: string;
   title: string;
   isSimulated: boolean;
+  simEnabled?: boolean;
   status: 'LIVE' | 'COMPLETED';
   lastSeq: number;
   cycleNumber: number;
   maxOvers: number;
+  resultSummary?: string | null;
   teamA: { code: string; name: string };
   teamB: { code: string; name: string };
   currentInnings: {
@@ -18,11 +20,83 @@ export interface MatchSummary {
     wickets: number;
     overs: string;
     legalBalls: number;
+    remainingLegalBalls?: number;
     runRate: number | null;
     target: number | null;
+    runsRequired?: number | null;
     requiredRunRate: number | null;
     isFreeHit: boolean;
   } | null;
+}
+
+export interface ScorecardBatter {
+  playerId: string;
+  name: string;
+  battingOrder: number;
+  runs: number;
+  balls: number;
+  fours: number;
+  sixes: number;
+  strikeRate: number | null;
+  isOut: boolean;
+  dismissal: string;
+}
+
+export interface ScorecardBowler {
+  playerId: string;
+  name: string;
+  overs: string;
+  legalBalls: number;
+  maidens: number;
+  runsConceded: number;
+  wickets: number;
+  economy: number | null;
+}
+
+export interface ScorecardFallOfWicket {
+  wicketNumber: number;
+  scoreRuns: number;
+  overs: string;
+  batterName: string;
+  dismissal: string;
+}
+
+export interface ScorecardInnings {
+  inningsNumber: number;
+  status: 'LIVE' | 'COMPLETED';
+  battingTeam: { code: string; name: string };
+  bowlingTeam: { code: string; name: string };
+  runs: number;
+  wickets: number;
+  overs: string;
+  legalBalls: number;
+  remainingLegalBalls: number;
+  runRate: number | null;
+  target: number | null;
+  runsRequired: number | null;
+  requiredRunRate: number | null;
+  extras: {
+    total: number;
+    wides: number;
+    noBalls: number;
+    byes: number;
+    legByes: number;
+  };
+  batting: ScorecardBatter[];
+  bowling: ScorecardBowler[];
+  fallOfWickets: ScorecardFallOfWicket[];
+}
+
+export interface MatchScorecard {
+  matchId: string;
+  title: string;
+  isSimulated: boolean;
+  cycleNumber: number;
+  cycleStatus: 'LIVE' | 'COMPLETED';
+  maxOvers: number;
+  lastSeq: number;
+  resultSummary: string | null;
+  innings: ScorecardInnings[];
 }
 
 export interface BallEvent {
