@@ -2,6 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import type { WebSocket } from 'ws';
 import type { PrismaClient } from '../../generated/prisma/client.js';
+import {
+  fetchApprovedChatMessagesAfter,
+  getLatestApprovedChatCursor,
+  subtractMsFromCursorTimestamp,
+  type ChatBroadcastEvent,
+  type ChatHistoryCursor,
+} from '../chat/index.js';
 import { fetchBallBatch } from '../matches/matches.service.js';
 import type { SimulatorService } from '../simulator/index.js';
 import { MatchPublicationCoordinator } from './websocket.publication.js';
@@ -27,6 +34,12 @@ export function createPrismaWsDataAccess(prisma: PrismaClient): WsDataAccess {
     fetchBalls(matchId, gtSeq, lteSeq, limit) {
       return fetchBallBatch(prisma, matchId, gtSeq, lteSeq, limit);
     },
+    getLatestChatCursor(matchId) {
+      return getLatestApprovedChatCursor(prisma, matchId);
+    },
+    fetchChatMessagesAfter(matchId, after, limit) {
+      return fetchApprovedChatMessagesAfter(prisma, matchId, after, limit);
+    },
   };
 }
 
@@ -42,9 +55,14 @@ export class WebSocketHub {
   private readonly simulatorUnsubs: Array<() => void> = [];
   private readonly replaySemaphore: ReplaySemaphore;
   private readonly activeReplayTasks: Set<Promise<void>> = new Set();
+  // Chat recovery state is completely independent of cricket delivery sequences/coordinators.
+  private readonly lastChatCursors: Map<string, ChatHistoryCursor | null> = new Map();
+  private readonly recentChatIds: Map<string, Set<string>> = new Map();
+  private readonly chatReconcileInFlight: Set<string> = new Set();
 
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private reconcileTimer: NodeJS.Timeout | null = null;
+  private chatReconcileTimer: NodeJS.Timeout | null = null;
   private closing = false;
   private totalConnections = 0;
 
@@ -114,6 +132,14 @@ export class WebSocketHub {
       this.runReconciliationSweep();
     }, this.config.reconcileIntervalMs);
     this.reconcileTimer.unref();
+
+    // Independent low-frequency chat recovery sweep (never blocks ball replay or simulator).
+    this.chatReconcileTimer = setInterval(() => {
+      for (const matchId of this.rooms.keys()) {
+        void this.reconcileChat(matchId);
+      }
+    }, 5_000);
+    this.chatReconcileTimer.unref();
   }
 
   /**
@@ -167,6 +193,160 @@ export class WebSocketHub {
       } catch {
         this.cleanupClient(client);
       }
+    }
+  }
+
+  /**
+   * Broadcasts a moderation-approved fan chat event to LIVE subscribers without touching
+   * cricket ball sequence cursors. Records message ID in a small bounded FIFO set so any
+   * concurrent chat reconciliation sweep avoids sending an unnecessary duplicate frame.
+   */
+  broadcastChatMessage(event: ChatBroadcastEvent): void {
+    if (this.closing) return;
+    this.recordSentChatId(event.matchId, event.message.id);
+    this.broadcastNonBallEvent(event.matchId, event as unknown as Record<string, unknown>);
+  }
+
+  private recordSentChatId(matchId: string, messageId: string): void {
+    let seen = this.recentChatIds.get(matchId);
+    if (!seen) {
+      seen = new Set();
+      this.recentChatIds.set(matchId, seen);
+    }
+    // Refresh insertion position on repeat observations for accurate LRU-style pruning.
+    seen.delete(messageId);
+    seen.add(messageId);
+    // Bounded memory: 1,000 IDs (~40 KB/room) comfortably covers the 10s MVCC overlap window.
+    while (seen.size > 1_000) {
+      const oldest = seen.values().next().value;
+      if (oldest === undefined) break;
+      seen.delete(oldest);
+    }
+  }
+
+  /**
+   * Recovers approved chat messages committed to PostgreSQL whose post-commit WS broadcast
+   * failed OR whose concurrent transaction committed after a slightly newer timestamped row
+   * (MVCC visibility inversion).
+   *
+   * Strategy (zero DB migration required):
+   * - Uses a bounded 10-second timestamp overlap window behind `lastChatCursors` paired with
+   *   a bounded 1,000-ID deduplication set per active room.
+   * - Drains up to 5 batches of 100 rows per sweep so large bursts recover quickly without
+   *   monopolizing the event loop or touching cricket ball sequence numbers.
+   */
+  async reconcileChat(matchId: string): Promise<number> {
+    if (
+      this.closing ||
+      !this.dataAccess.getLatestChatCursor ||
+      !this.dataAccess.fetchChatMessagesAfter ||
+      this.chatReconcileInFlight.has(matchId)
+    ) {
+      return 0;
+    }
+
+    const room = this.rooms.get(matchId);
+    if (!room || room.size === 0) return 0;
+
+    const OVERLAP_LOOKBACK_MS = 10_000;
+    const BATCH_LIMIT = 100;
+    const MAX_BATCHES_PER_SWEEP = 5;
+    const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
+
+    this.chatReconcileInFlight.add(matchId);
+    try {
+      // First observation anchors at the current latest cursor and pre-seeds IDs inside
+      // the overlap window so initial historical chat is not re-broadcast as live events.
+      if (!this.lastChatCursors.has(matchId)) {
+        const latest = await this.dataAccess.getLatestChatCursor(matchId);
+        if (this.closing || !this.rooms.has(matchId)) return 0;
+        if (latest) {
+          const seedFrom: ChatHistoryCursor = {
+            timestamp: subtractMsFromCursorTimestamp(latest.timestamp, OVERLAP_LOOKBACK_MS),
+            id: ZERO_UUID,
+          };
+          const recent = await this.dataAccess.fetchChatMessagesAfter(
+            matchId,
+            seedFrom,
+            BATCH_LIMIT * 2,
+          );
+          if (this.closing || !this.rooms.has(matchId)) return 0;
+          for (const rec of recent) {
+            this.recordSentChatId(matchId, rec.id);
+          }
+        }
+        this.lastChatCursors.set(matchId, latest);
+        return 0;
+      }
+
+      const currentCursor = this.lastChatCursors.get(matchId) ?? null;
+      let queryAfter: ChatHistoryCursor | null = currentCursor
+        ? {
+            timestamp: subtractMsFromCursorTimestamp(currentCursor.timestamp, OVERLAP_LOOKBACK_MS),
+            id: ZERO_UUID,
+          }
+        : null;
+
+      let emitted = 0;
+      let newestCursor: ChatHistoryCursor | null = currentCursor;
+
+      for (let batchIdx = 0; batchIdx < MAX_BATCHES_PER_SWEEP; batchIdx += 1) {
+        const rows = await this.dataAccess.fetchChatMessagesAfter(
+          matchId,
+          queryAfter,
+          BATCH_LIMIT,
+        );
+        if (this.closing || !this.rooms.has(matchId) || rows.length === 0) break;
+
+        let lastRowCursor: ChatHistoryCursor | null = null;
+        for (const record of rows) {
+          const seen = this.recentChatIds.get(matchId);
+          if (!seen?.has(record.id)) {
+            this.broadcastChatMessage({
+              type: 'chat',
+              matchId: record.matchId,
+              message: {
+                id: record.id,
+                authorName: record.authorName,
+                text: record.text,
+                createdAt: record.createdAt,
+              },
+            });
+            emitted += 1;
+          }
+          try {
+            const decoded = JSON.parse(
+              Buffer.from(record.cursor, 'base64url').toString('utf8'),
+            ) as { t?: string; i?: string };
+            if (typeof decoded.t === 'string' && typeof decoded.i === 'string') {
+              lastRowCursor = { timestamp: decoded.t, id: decoded.i };
+              // Track strictly highest seen cursor (overlap never moves cursor backwards).
+              if (
+                !newestCursor ||
+                lastRowCursor.timestamp > newestCursor.timestamp ||
+                (lastRowCursor.timestamp === newestCursor.timestamp &&
+                  lastRowCursor.id > newestCursor.id)
+              ) {
+                newestCursor = lastRowCursor;
+              }
+            }
+          } catch {
+            // ignore malformed cursor unexpectedly returned by mock
+          }
+        }
+
+        if (rows.length < BATCH_LIMIT || !lastRowCursor) break;
+        queryAfter = lastRowCursor;
+      }
+
+      if (!this.closing && this.rooms.has(matchId) && newestCursor) {
+        this.lastChatCursors.set(matchId, newestCursor);
+      }
+      return emitted;
+    } catch {
+      return 0;
+    } finally {
+      this.chatReconcileInFlight.delete(matchId);
     }
   }
 
@@ -542,6 +722,8 @@ export class WebSocketHub {
       this.totalConnections = Math.max(0, this.totalConnections - 1);
       if (room.size === 0) {
         this.rooms.delete(client.matchId);
+        this.lastChatCursors.delete(client.matchId);
+        this.recentChatIds.delete(client.matchId);
         // Prune inactive coordinators for matches without an attached simulator to bound memory.
         if (!this.attachedSimulatorMatches.has(client.matchId)) {
           const coord = this.coordinators.get(client.matchId);
@@ -569,6 +751,13 @@ export class WebSocketHub {
       clearInterval(this.reconcileTimer);
       this.reconcileTimer = null;
     }
+    if (this.chatReconcileTimer) {
+      clearInterval(this.chatReconcileTimer);
+      this.chatReconcileTimer = null;
+    }
+    this.lastChatCursors.clear();
+    this.recentChatIds.clear();
+    this.chatReconcileInFlight.clear();
 
     for (const unsub of this.simulatorUnsubs) {
       unsub();

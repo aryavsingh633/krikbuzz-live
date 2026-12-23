@@ -48,7 +48,8 @@
 
 | Surface | Limit | Mechanism | Response |
 |---|---|---|---|
-| `POST /api/matches/:id/chat` | **5 msgs / 10s per `userId`** | In-memory rolling timestamp window | `429 Too Many Requests` |
+| `POST /api/matches/:id/chat` | **5 msgs / 10s per `userId`** | In-memory synchronous rolling window (reserves before async DB/AI; counts `422`/`503`) | `429 Too Many Requests` + `Retry-After` |
+| `GET /api/matches/:id/chat` | 120 req / 60s per IP | Independent in-memory rolling window | `429` + `Retry-After` |
 | `POST /api/auth/login` & `signup` | 15 req / 60s per IP | In-memory rolling window | `429` |
 | `POST /api/matches/:id/ask` | 10 req / 60s per IP **+ concurrent cap** (max 2 in-flight/IP, max 10 global) | In-memory rolling window + active counter | `429` |
 | Global API fallback | 120 req / 60s per IP (excluding WS/health) | Lightweight middleware | `429` |

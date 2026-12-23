@@ -28,6 +28,16 @@ export interface AppEnv {
   wsMaxReplayBufferEvents: number;
   wsMaxConcurrentReplays: number;
   wsAllowedOrigins: string[];
+  aiProvider: 'groq' | 'openrouter';
+  groqApiKey: string;
+  groqBaseUrl: string;
+  groqModerationModel: string;
+  openRouterApiKey: string;
+  openRouterBaseUrl: string;
+  openRouterModerationModel: string;
+  aiModerationTimeoutMs: number;
+  aiModerationMaxConcurrent: number;
+  aiModerationMaxRequestsPerMinute: number;
 }
 
 const VALID_NODE_ENVS: ReadonlySet<string> = new Set([
@@ -288,6 +298,96 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     }
   }
 
+  const rawAiProvider = (raw.AI_PROVIDER ?? 'openrouter').trim().toLowerCase();
+  if (rawAiProvider !== 'groq' && rawAiProvider !== 'openrouter') {
+    errors.push(
+      `AI_PROVIDER must be "groq" or "openrouter" (received "${raw.AI_PROVIDER}")`,
+    );
+  }
+  const aiProvider: 'groq' | 'openrouter' = rawAiProvider === 'groq' ? 'groq' : 'openrouter';
+
+  function validateProviderBaseUrl(
+    rawUrl: string | undefined,
+    defaultUrl: string,
+    envName: string,
+    allowCustomFlagName: string,
+    officialDomain: string,
+  ): string {
+    const allowCustom = (raw[allowCustomFlagName] ?? 'false').trim().toLowerCase() === 'true';
+    const value = (rawUrl ?? defaultUrl).trim().replace(/\/+$/, '');
+    if (!value) {
+      errors.push(`${envName} cannot be empty`);
+      return defaultUrl;
+    }
+    try {
+      const parsed = new URL(value);
+      const host = parsed.hostname.toLowerCase();
+      const isLoopback =
+        host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+      const isOfficialHost = host === officialDomain || host.endsWith(`.${officialDomain}`);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        errors.push(`${envName} must use http:// or https:// protocol`);
+      } else if (parsed.username || parsed.password) {
+        errors.push(`${envName} must not contain embedded credentials`);
+      } else if (rawNodeEnv === 'production' && parsed.protocol !== 'https:') {
+        errors.push(`${envName} must use https:// in production`);
+      } else if (!allowCustom && !isOfficialHost && !(rawNodeEnv !== 'production' && isLoopback)) {
+        errors.push(
+          `${envName} must point to ${officialDomain} (set ${allowCustomFlagName}=true for a trusted proxy)`,
+        );
+      }
+    } catch {
+      errors.push(`${envName} must be a valid URL (received "${value}")`);
+    }
+    return value;
+  }
+
+  const groqApiKey = (raw.GROQ_API_KEY ?? '').trim();
+  const groqBaseUrl = validateProviderBaseUrl(
+    raw.GROQ_BASE_URL,
+    'https://api.groq.com/openai/v1',
+    'GROQ_BASE_URL',
+    'GROQ_ALLOW_CUSTOM_BASE_URL',
+    'groq.com',
+  );
+  const groqModerationModel = (raw.GROQ_MODERATION_MODEL ?? '').trim();
+
+  const openRouterApiKey = (raw.OPENROUTER_API_KEY ?? '').trim();
+  const openRouterBaseUrl = validateProviderBaseUrl(
+    raw.OPENROUTER_BASE_URL,
+    'https://openrouter.ai/api/v1',
+    'OPENROUTER_BASE_URL',
+    'OPENROUTER_ALLOW_CUSTOM_BASE_URL',
+    'openrouter.ai',
+  );
+  const openRouterModerationModel = (raw.OPENROUTER_MODERATION_MODEL ?? '').trim();
+
+  const aiModerationTimeoutMs = parsePositiveInt(
+    raw.AI_MODERATION_TIMEOUT_MS,
+    10_000,
+    'AI_MODERATION_TIMEOUT_MS',
+    500,
+    30_000,
+    errors,
+  );
+  const aiModerationMaxConcurrent = parsePositiveInt(
+    raw.AI_MODERATION_MAX_CONCURRENT,
+    aiProvider === 'groq' ? 2 : 8,
+    'AI_MODERATION_MAX_CONCURRENT',
+    1,
+    100,
+    errors,
+  );
+  // Conservative default for Groq free tier (30 RPM official limit for openai/gpt-oss-20b).
+  const aiModerationMaxRequestsPerMinute = parsePositiveInt(
+    raw.AI_MODERATION_MAX_REQUESTS_PER_MINUTE,
+    aiProvider === 'groq' ? 25 : 120,
+    'AI_MODERATION_MAX_REQUESTS_PER_MINUTE',
+    1,
+    10_000,
+    errors,
+  );
+
   if (errors.length > 0) {
     throw new Error(`Invalid environment configuration:\n- ${errors.join('\n- ')}`);
   }
@@ -320,5 +420,15 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     wsMaxReplayBufferEvents,
     wsMaxConcurrentReplays,
     wsAllowedOrigins,
+    aiProvider,
+    groqApiKey,
+    groqBaseUrl,
+    groqModerationModel,
+    openRouterApiKey,
+    openRouterBaseUrl,
+    openRouterModerationModel,
+    aiModerationTimeoutMs,
+    aiModerationMaxConcurrent,
+    aiModerationMaxRequestsPerMinute,
   };
 }

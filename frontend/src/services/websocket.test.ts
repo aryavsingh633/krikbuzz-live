@@ -6,6 +6,7 @@ import {
   computeSnapshotRetryPlan,
   createCoalescedLoader,
   isFutureCursor,
+  mergeChatMessages,
   mergeRefreshedMatchSnapshot,
   parseServerStreamEvent,
   shouldRefreshPredictionsForBall,
@@ -289,5 +290,95 @@ describe('frontend websocket service helpers', () => {
     const runFetch = refLike.current;
     const res2 = await runFetch('/api/matches');
     expect(res2.ok).toBe(true);
+  });
+
+  it('parses chat WS frames strictly and merges/deduplicates history + live messages deterministically', () => {
+    const valid = parseServerStreamEvent(
+      JSON.stringify({
+        type: 'chat',
+        matchId: 'demo',
+        message: {
+          id: 'm2',
+          authorName: 'Aarav',
+          text: 'What a yorker! 🔥',
+          createdAt: '2026-12-22T19:00:02.000Z',
+        },
+      }),
+    );
+    expect(valid?.type).toBe('chat');
+    expect(
+      parseServerStreamEvent(
+        JSON.stringify({ type: 'chat', matchId: 'demo', message: { id: '', text: 'bad' } }),
+      ),
+    ).toBeNull();
+
+    // Live message arrives before history completes: mergeChatMessages keeps both sorted & deduped.
+    const live = [
+      {
+        id: 'm2',
+        matchId: 'demo',
+        authorName: 'Aarav',
+        text: 'Second',
+        createdAt: '2026-12-22T19:00:02.000Z',
+      },
+    ];
+    const history = [
+      {
+        id: 'm1',
+        matchId: 'demo',
+        authorName: 'Riya',
+        text: 'First',
+        createdAt: '2026-12-22T19:00:01.000Z',
+      },
+      {
+        id: 'm2',
+        matchId: 'demo',
+        authorName: 'Aarav',
+        text: 'Second',
+        createdAt: '2026-12-22T19:00:02.000Z',
+      },
+    ];
+    const merged = mergeChatMessages(live, history, 200);
+    expect(merged.map((m) => m.id)).toEqual(['m1', 'm2']);
+
+    // Cap keeps newest messages when feed exceeds maxItems.
+    const capped = mergeChatMessages(
+      merged,
+      [
+        {
+          id: 'm3',
+          matchId: 'demo',
+          authorName: 'Sam',
+          text: 'Third',
+          createdAt: '2026-12-22T19:00:03.000Z',
+        },
+      ],
+      2,
+    );
+    expect(capped.map((m) => m.id)).toEqual(['m2', 'm3']);
+
+    // Preserves microsecond-exact ordering when two messages share the exact same millisecond.
+    const sameMs = mergeChatMessages(
+      [
+        {
+          id: 'z-earlier-micros',
+          matchId: 'demo',
+          authorName: 'A',
+          text: 'First µs',
+          createdAt: '2026-12-22T19:00:05.123100Z',
+        },
+      ],
+      [
+        {
+          id: 'a-later-micros',
+          matchId: 'demo',
+          authorName: 'B',
+          text: 'Second µs',
+          createdAt: '2026-12-22T19:00:05.123900Z',
+        },
+      ],
+      200,
+    );
+    expect(sameMs.map((m) => m.id)).toEqual(['z-earlier-micros', 'a-later-micros']);
   });
 });

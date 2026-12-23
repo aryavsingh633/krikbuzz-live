@@ -73,11 +73,14 @@
 
 ### 2.6 Fan Chat & Moderation (M5)
 - Unauthenticated chat returns `401`.
-- 5 messages within 10s succeed (`201`); 6th returns `429` without calling mocked moderation!
+- 5 messages within 10s succeed (`201`); 6th returns `429` with `Retry-After` without calling mocked moderation (including concurrent POST bursts!).
+- Rejected (`422`) and unavailable (`503`) moderation attempts still count toward the 5/10s limit.
 - Wait for rolling window expiry → message accepted again (`201`).
-- Abusive message flagged by mocked AI returns `422`, NOT persisted in DB, NOT broadcast over WS.
-- Mocked AI timeout/500 returns `503`, NOT `422`, NOT persisted/broadcast.
-- Script payload (`<script>alert(1)</script>`) stored safely as plain text and escaped in UI.
+- Abusive message flagged by mocked AI returns `422`, NOT persisted in DB, NOT broadcast over WS, raw text never logged.
+- Mocked AI timeout/network error/429/500/invalid JSON/missing key returns `503`, NOT `422`, NOT persisted/broadcast.
+- Script payload (`<script>alert(1)</script>`) stored safely as plain text and escaped in UI (no `dangerouslySetInnerHTML`).
+- Independent `reconcileChat()` recovers a dropped post-commit broadcast without altering ball `seq`.
+- **Phase 7 audit real-guard 50-client WS + simulator + predictions + chat (`backend/scripts/bench-phase7.ts`, real `createChatModerator` + `createOpenRouterClient`, 1,200ms mocked HTTP transport, `krikbuzz_test`, 60 deliveries at 2s interval):** `3,000 / 3,000` ball messages delivered (`0` missing, `0` dupes, `0` out-of-order); ball latency `min=6ms`, `mean=11.18ms`, `p50=10ms`, `p95=20ms`, `p99=26ms`, **`max=30ms`**, `0` over `1,000ms`; simulator cadence `min=1971ms`, `avg=1999.5ms`, `max=2021ms`, `0` over `3,000ms`; moderation `configuredMaxConcurrent=8`, **`observedPeakConcurrency=8`**, **`permitsLeakedAfter=0`**, `transportCalls=12`, `approved201=11`, `rejected422=1`, `busy503=4` (12-user burst properly capped at 8), `550 / 550` chat fan-out, chat latency `min=2ms`, `p50=6ms`, `p95=9ms`, **`max=11ms`**; predictions `6` created (`201`), `9` `leaderboard.updated` events; RSS `233.25 MB → 190.91 MB`. *(Local single-host benchmark with mocked HTTP transport — not a live LLM or public network SLA.)*
 
 ### 2.7 AI Commentary, Grounding & Prompt Injection (M6)
 - **Non-blocking test:** mock OpenRouter commentary latency to `5,000ms` (or permanent error) → assert simulator still persists & broadcasts live balls on time (~2s) with zero delay!

@@ -1,4 +1,5 @@
 import type { WebSocket } from 'ws';
+import type { ChatHistoryCursor, ChatMessageRecord } from '../chat/chat.types.js';
 import type { BallDto } from '../matches/matches.types.js';
 
 export type WsConnectionState = 'REPLAYING' | 'LIVE' | 'CLOSING' | 'CLOSED';
@@ -76,4 +77,11 @@ export interface WsDataAccess {
   getMatchLastSeq(matchId: string): Promise<bigint | null>;
   /** Returns committed BallDto rows with `gtSeq < seq <= lteSeq` ascending, capped at `limit`. */
   fetchBalls(matchId: string, gtSeq: bigint, lteSeq: bigint, limit: number): Promise<BallDto[]>;
+  /** Optional chat cursor & recovery hooks (independent of cricket delivery sequence). */
+  getLatestChatCursor?(matchId: string): Promise<ChatHistoryCursor | null>;
+  fetchChatMessagesAfter?(
+    matchId: string,
+    after: ChatHistoryCursor | null,
+    limit: number,
+  ): Promise<ChatMessageRecord[]>;
 }

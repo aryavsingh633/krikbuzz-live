@@ -4,23 +4,25 @@
 
 ---
 
-## 1. OpenRouter Integration Layer
+## 1. AI Provider Integration Layer (Groq & OpenRouter)
 
-- Single module: `backend/src/modules/ai/openrouter.ts` using **native `fetch`** (no SDK/LangChain bloat).
-- Configurable env vars:
-  - `OPENROUTER_API_KEY` (required for live AI)
-  - `OPENROUTER_BASE_URL` (default `https://openrouter.ai/api/v1`)
-  - `AI_COMMENTARY_MODEL` (fast, ultra-low-cost model)
-  - `AI_MODERATION_MODEL` (fast, reliable classification model)
-  - `AI_ASK_MODEL` (reliable instruction-following JSON model)
-  - `AI_COMMENTARY_ENABLED` (default `false` in `.env.example` / dev to prevent accidental spend; `true` in staging/prod evaluation)
-  - `AI_COMMENTARY_BATCH_MAX_SIZE` (default `5`, clamped `1..10`)
-  - `AI_COMMENTARY_BATCH_MAX_WAIT_MS` (default `2500` ms)
-  - `AI_COMMENTARY_MAX_RPM` (default `12` batched calls/min ≈ `60` balls/min headroom)
-  - `AI_TIMEOUT_MS` (default `8000` for commentary/ask, `5000` for moderation)
-- Sends `AbortSignal.timeout(timeoutMs)` on every request.
-- Strips markdown code fences if a model wraps JSON, then validates strictly against TypeScript type guards (rejecting missing keys, wrong types, oversized strings).
-- Retry policy (for async commentary jobs): retry HTTP `429`, `500`, `502`, `503`, `504`, and network timeouts with exponential backoff (`5s → 15s → 45s → 120s`, max 4 attempts). Do **not** retry `400`/`401`/`403` config errors (log clearly and mark `FAILED` so credits aren't wasted).
+- **Phase 7 implemented (`backend/src/modules/ai/`):** shared OpenAI-compatible native `fetch` transport (`ai-client.ts`) reused by `groq.client.ts` and `openrouter.client.ts` (zero SDK/LangChain bloat, context-safe `defaultFetch` wrapper, `64 KB` bounded response body read, single `AbortController` covering headers + body).
+- Selected explicitly via `AI_PROVIDER` (`groq` | `openrouter`). **Zero automatic cross-provider fallback** (prevents unexpected spend and duplicate requests).
+- **Primary free-tier dev provider — Groq:**
+  - `GROQ_API_KEY` (server-side only; missing fails closed with `503`)
+  - `GROQ_BASE_URL` (default `https://api.groq.com/openai/v1`; `https:` + `groq.com` enforced in production)
+  - `GROQ_MODERATION_MODEL` (configured: `openai/gpt-oss-20b`; verified compatible with `response_format: { type: 'json_schema', strict: true }`. Because it is a reasoning model, `groq.client.ts` sets `reasoning_effort: 'low'` and `max_completion_tokens: 256` so internal thoughts do not truncate the JSON decision. Optional safety-specialized alternative: `openai/gpt-oss-safeguard-20b`.)
+  - Official free-tier limits (`console.groq.com/docs/rate-limits`): **`30 RPM`**, **`1,000 RPD`**, **`8,000 TPM`**, **`200,000 TPD`** (org-wide; developer dashboard is authoritative). Default global cap: `AI_MODERATION_MAX_REQUESTS_PER_MINUTE=25`.
+- **Alternative provider — OpenRouter:**
+  - `OPENROUTER_API_KEY`, `OPENROUTER_BASE_URL` (default `https://openrouter.ai/api/v1`), `OPENROUTER_MODERATION_MODEL` (default `AI_MODERATION_MAX_REQUESTS_PER_MINUTE=120`, `AI_MODERATION_MAX_CONCURRENT=8`).
+- Shared moderation knobs: `AI_MODERATION_TIMEOUT_MS` (default `10000`), `AI_MODERATION_MAX_CONCURRENT` (`2` default for Groq, `8` for OpenRouter), `AI_MODERATION_MAX_REQUESTS_PER_MINUTE`.
+- **Safe diagnostics:** logs `provider`, `model`, `code`, `status`, and allowlisted `detail` (e.g. `MISSING_API_KEY`, `PROVIDER_RATE_LIMITED`, `UNSUPPORTED_RESPONSE_FORMAT`) — **never** API keys, `Authorization` headers, raw chat text, or raw error bodies.
+- **Chat Moderation (M5 — `backend/src/modules/chat/chat.moderation.ts`):**
+  - Frames untrusted message text via `<fan_message>${JSON.stringify(text)}</fan_message>` to neutralize delimiter breakout & prompt injection.
+  - Requests strict JSON schema `{"allowed": boolean, "category": "SAFE" | "HARASSMENT" | "HATE_SPEECH" | "THREAT" | "TARGETED_ABUSE" | "SEVERE_PROFANITY" | "INAPPROPRIATE"}` and rejects extra keys, unknown categories, or contradictory booleans.
+  - Always **fails closed** (`HTTP 503 MODERATION_UNAVAILABLE`) on missing credentials/model, timeouts, network errors, `400`/`401`/`403`/`429`/`5xx`, malformed responses, global budget exhaustion, or concurrency saturation. Runs strictly outside DB transactions and simulator/WS locks.
+  - Automated CI tests use deterministic mocked responses; live verification runs only manually via `RUN_LIVE_AI_TESTS=true npm --workspace=backend exec tsx scripts/verify-ai-moderation.ts`.
+- Retry policy (for Phase 8 async commentary jobs): retry HTTP `429`, `500`, `502`, `503`, `504`, and network timeouts with exponential backoff (`5s → 15s → 45s → 120s`, max 4 attempts). Do **not** retry `400`/`401`/`403` config errors.
 
 ---
 

@@ -1,5 +1,7 @@
 import type {
   BallEvent,
+  ChatMessageDto,
+  ChatStreamEvent,
   ConnectedEvent,
   LeaderboardUpdatedEvent,
   ServerStreamEvent,
@@ -94,6 +96,23 @@ export function parseServerStreamEvent(raw: string): ServerStreamEvent | null {
       return null;
     }
     return parsed as unknown as LeaderboardUpdatedEvent;
+  }
+
+  if (parsed.type === 'chat') {
+    const msg = parsed.message;
+    if (
+      typeof parsed.matchId !== 'string' ||
+      !isObject(msg) ||
+      typeof msg.id !== 'string' ||
+      msg.id.length === 0 ||
+      typeof msg.authorName !== 'string' ||
+      typeof msg.text !== 'string' ||
+      typeof msg.createdAt !== 'string' ||
+      Number.isNaN(Date.parse(msg.createdAt))
+    ) {
+      return null;
+    }
+    return parsed as unknown as ChatStreamEvent;
   }
 
   if (parsed.type === 'ball') {
@@ -293,4 +312,49 @@ export function createCoalescedLoader<T>(loader: () => Promise<T>): () => Promis
     });
     return inFlight;
   };
+}
+
+export const DEFAULT_CHAT_FEED_LIMIT = 200;
+export const HARD_CHAT_FEED_CAP = 500;
+
+/** Extracts normalized 6-digit fractional seconds from an ISO 8601 UTC timestamp string. */
+function extractNormalizedMicros(iso: string): string {
+  const match = /\.(\d+)Z$/i.exec(iso);
+  if (!match) return '000000';
+  return match[1]!.padEnd(6, '0').slice(0, 6);
+}
+
+/**
+ * Merges chat messages (history pages, reconnect catch-up, live WS events) with:
+ * - Strict deduplication by stable message ID.
+ * - Deterministic chronological ordering by (ms timestamp, microsecond fraction, id tie-breaker).
+ * - Bounded cap keeping newest messages when exceeding `maxItems`.
+ */
+export function mergeChatMessages(
+  existing: readonly ChatMessageDto[],
+  incoming: readonly ChatMessageDto[],
+  maxItems: number = DEFAULT_CHAT_FEED_LIMIT,
+): ChatMessageDto[] {
+  if (incoming.length === 0) return [...existing];
+
+  const byId = new Map<string, ChatMessageDto>();
+  for (const msg of existing) {
+    byId.set(msg.id, msg);
+  }
+  for (const msg of incoming) {
+    byId.set(msg.id, msg);
+  }
+
+  const sorted = [...byId.values()].sort((a, b) => {
+    const timeA = Date.parse(a.createdAt);
+    const timeB = Date.parse(b.createdAt);
+    if (timeA !== timeB) return timeA - timeB;
+    const microA = extractNormalizedMicros(a.createdAt);
+    const microB = extractNormalizedMicros(b.createdAt);
+    if (microA !== microB) return microA.localeCompare(microB);
+    return a.id.localeCompare(b.id);
+  });
+
+  if (sorted.length <= maxItems) return sorted;
+  return sorted.slice(sorted.length - maxItems);
 }

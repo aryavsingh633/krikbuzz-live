@@ -11,7 +11,12 @@ import {
   shouldRefreshPredictionsForBall,
   type StreamReducerState,
 } from '../services/websocket';
-import type { BallEvent, ConnectionStatus, MatchSummary } from '../types/realtime';
+import type {
+  BallEvent,
+  ChatStreamEvent,
+  ConnectionStatus,
+  MatchSummary,
+} from '../types/realtime';
 
 export interface SocketLike {
   readyState: number;
@@ -27,6 +32,8 @@ export interface UseMatchStreamOptions {
   maxFeedSize?: number;
   socketFactory?: (url: string) => SocketLike;
   fetchFn?: typeof fetch;
+  /** Optional listener invoked for each live `chat` frame (stored in a ref — never resets WS). */
+  onChatEvent?: (event: ChatStreamEvent) => void;
 }
 
 export interface UseMatchStreamResult {
@@ -36,6 +43,8 @@ export interface UseMatchStreamResult {
   lastAppliedSeq: number;
   leaderboardVersion: number;
   predictionRefreshVersion: number;
+  /** Incremented on each WebSocket `connected` event so ChatPanel runs bounded catch-up. */
+  chatSyncVersion: number;
   errorMessage: string | null;
   retry: () => void;
 }
@@ -61,6 +70,7 @@ export function useMatchStream({
   maxFeedSize = DEFAULT_FEED_LIMIT,
   socketFactory = defaultSocketFactory,
   fetchFn = defaultFetch,
+  onChatEvent,
 }: UseMatchStreamOptions): UseMatchStreamResult {
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const [match, setMatch] = useState<MatchSummary | null>(null);
@@ -68,14 +78,17 @@ export function useMatchStream({
   const [lastAppliedSeq, setLastAppliedSeq] = useState<number>(0);
   const [leaderboardVersion, setLeaderboardVersion] = useState<number>(0);
   const [predictionRefreshVersion, setPredictionRefreshVersion] = useState<number>(0);
+  const [chatSyncVersion, setChatSyncVersion] = useState<number>(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState<number>(0);
 
-  // Store injectable factories in refs so inline caller functions never tear down the socket.
+  // Store injectable factories & chat callback in refs so inline caller functions never tear down the socket.
   const socketFactoryRef = useRef(socketFactory);
   const fetchFnRef = useRef(fetchFn);
+  const onChatEventRef = useRef(onChatEvent);
   socketFactoryRef.current = socketFactory;
   fetchFnRef.current = fetchFn;
+  onChatEventRef.current = onChatEvent;
 
   const disposedRef = useRef(false);
   const generationRef = useRef(0);
@@ -231,6 +244,11 @@ export function useMatchStream({
           setLeaderboardVersion((v) => v + 1);
           return;
         }
+        if (msg.type === 'chat') {
+          // Chat event is strictly independent of cricket ball sequence cursors.
+          onChatEventRef.current?.(msg);
+          return;
+        }
         if (msg.type === 'connected') {
           // Future-cursor guard: if our local cursor is ahead of PostgreSQL (e.g. stale
           // client state or server rebuild), do NOT silently drop deliveries <= lastAppliedSeq.
@@ -265,9 +283,10 @@ export function useMatchStream({
 
           setStatus('live');
           setErrorMessage(null);
-          // Refresh authoritative standings & prediction eligibility on connect/reconnect.
+          // Refresh authoritative standings, prediction eligibility & chat catch-up on connect/reconnect.
           setLeaderboardVersion((v) => v + 1);
           setPredictionRefreshVersion((v) => v + 1);
+          setChatSyncVersion((v) => v + 1);
           if (stableTimerRef.current === null) {
             stableTimerRef.current = window.setTimeout(() => {
               stableTimerRef.current = null;
@@ -465,6 +484,7 @@ export function useMatchStream({
     lastAppliedSeq,
     leaderboardVersion,
     predictionRefreshVersion,
+    chatSyncVersion,
     errorMessage,
     retry,
   };

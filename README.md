@@ -2,8 +2,8 @@
 
 A mobile-first, real-time cricket match centre with live ball-by-ball updates, fan predictions, moderation-backed chat, and grounded AI commentary (India AI Open Round 2 — Full Stack Developer: Build).
 
-> **Current Status:** Phase 6 complete (authenticated over-bucket predictions, immediate locking on legal/wide/no-ball start, set-based transactional settlement with 10/3/0 scoring & incomplete-over voiding, live PostgreSQL-aggregated leaderboard with competition ranking, post-commit WS `leaderboard.updated` invalidation, and functional prediction & leaderboard panels on `/matches/demo`).
-> Fan chat & AI moderation, async AI commentary / Ask the Match, and full visual redesign are planned for Phases 7–9.
+> **Current Status:** Phase 7 complete (persistent fan chat via `POST /api/matches/:id/chat` & `GET /api/matches/:id/chat` with microsecond-exact keyset cursors, reusable OpenRouter `fetch` client, fail-closed AI moderation returning `422`/`503`, synchronous rolling-window `5 msgs / 10s` per-user rate limiter, non-ball WS `chat` broadcast + independent chat reconciliation, and accessible `ChatPanel` on `/matches/demo`).
+> Async AI commentary / Ask the Match and full visual redesign are planned for Phases 8–9.
 > The permanent `demo` match (T20, India vs Australia) is explicitly marked `isSimulated: true` and uses fictional/simulated data, not real international cricket scores.
 
 ---
@@ -69,6 +69,10 @@ Key authentication environment variables:
 - `AUTH_RATE_LIMIT_WINDOW_MS` (`60000`), `AUTH_RATE_LIMIT_MAX_IP` (`20`), `AUTH_RATE_LIMIT_MAX_LOGIN_ACCOUNT` (`10`), `AUTH_MAX_CONCURRENT_BCRYPT` (`8`)
 - `SIMULATOR_ENABLED` (`true`), `SIMULATOR_INTERVAL_MS` (`2000`, clamped `100..2500` so normal jitter stays below the official `3000ms` cadence), `SIMULATOR_LEASE_DURATION_MS` (`10000`), `SIMULATOR_LEASE_RENEW_INTERVAL_MS` (`3000`, must be `< duration / 2`)
 - `WS_HEARTBEAT_INTERVAL_MS` (`30000`), `WS_RECONCILE_INTERVAL_MS` (`1000`), `WS_MAX_CONNECTIONS` (`500`), `WS_MAX_CONCURRENT_UPGRADES` (`100`), `WS_MAX_PAYLOAD_BYTES` (`16384`), `WS_MAX_BUFFERED_BYTES` (`1048576`), `WS_REPLAY_BATCH_SIZE` (`500`), `WS_MAX_REPLAY_BUFFER_EVENTS` (`500`), `WS_MAX_CONCURRENT_REPLAYS` (`20`), `WS_ALLOWED_ORIGINS` (`http://localhost:5173,http://127.0.0.1:5173`)
+- `AI_PROVIDER` (`groq` primary free-tier dev provider, or `openrouter`; **no automatic cross-provider fallback**)
+- `GROQ_API_KEY` (server-side only), `GROQ_BASE_URL` (`https://api.groq.com/openai/v1`), `GROQ_MODERATION_MODEL` (`openai/gpt-oss-20b`; free tier: `30 RPM`, `1,000 RPD`, `8,000 TPM`, `200,000 TPD`)
+- `OPENROUTER_API_KEY` (server-side only; missing key fails closed with HTTP `503`), `OPENROUTER_BASE_URL` (`https://openrouter.ai/api/v1`), `OPENROUTER_MODERATION_MODEL`
+- `AI_MODERATION_TIMEOUT_MS` (`10000`), `AI_MODERATION_MAX_CONCURRENT` (`2` default for `groq`, `8` for `openrouter`), `AI_MODERATION_MAX_REQUESTS_PER_MINUTE` (`25` default for `groq`, `120` for `openrouter`)
 - `TEST_DATABASE_URL` (separate local database ending in `_test`, e.g., `krikbuzz_test`)
 
 ### 5. Create the test database, apply migrations & generate Prisma client

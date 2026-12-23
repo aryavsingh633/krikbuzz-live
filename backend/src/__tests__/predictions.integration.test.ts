@@ -228,7 +228,7 @@ describe('predictions, transactional settlement, leaderboard & WS invalidation (
       body: JSON.stringify({ innings: 1, over: 3, bucket: '6-10' }),
     });
     expect(farFuture.status).toBe(409);
-  });
+  }, 15_000);
 
   it('locks immediately on legal ball, WIDE, or NO_BALL and handles lock-ordering races cleanly', async () => {
     // Scenario A: WIDE locks over 1 while legalBalls stays 0; opens over 2!

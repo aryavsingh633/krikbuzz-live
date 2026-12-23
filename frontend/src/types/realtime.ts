@@ -87,8 +87,28 @@ export interface LeaderboardUpdatedEvent {
   settledThroughSeq: number;
 }
 
+export interface ChatMessageDto {
+  id: string;
+  matchId: string;
+  authorName: string;
+  text: string;
+  createdAt: string;
+}
+
+export interface ChatStreamEvent {
+  type: 'chat';
+  matchId: string;
+  message: {
+    id: string;
+    authorName: string;
+    text: string;
+    createdAt: string;
+  };
+}
+
 export type ServerStreamEvent =
   | BallEvent
   | ConnectedEvent
   | WsErrorEvent
-  | LeaderboardUpdatedEvent;
+  | LeaderboardUpdatedEvent
+  | ChatStreamEvent;

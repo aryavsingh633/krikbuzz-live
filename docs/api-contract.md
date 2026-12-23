@@ -216,32 +216,39 @@
 - **Errors:** `404` match not found.
 
 ### 1.8 Post Fan Chat Message
-- **`POST /api/matches/:id/chat`**
-- **Auth:** Bearer token required (`FAN` or `ADMIN`).
+- **`POST /api/matches/:id/chat`** *(Phase 7 implemented)*
+- **Auth:** Bearer token required (`FAN` or `ADMIN`). Author identity (`id`, `name`) is loaded strictly from PostgreSQL.
 - **Request:**
   ```json
   { "text": "What a cover drive!" }
   ```
-- **Validation:** `text` trimmed string, 1–500 chars; reject empty/whitespace-only or null bytes.
+- **Validation:** Plain JSON object containing only `text` (rejects unexpected/privileged fields like `userId`, `role`, `authorName`, `moderationStatus` with `400`). Trimmed string, **1–500 Unicode code points** (matching PostgreSQL `VARCHAR(500)`). Rejects empty/whitespace-only and ASCII/line-separator control characters while preserving Hindi Devanagari, Hinglish, English, and emojis.
 - **Execution Order:**
-  1. Authenticate & validate input (`401` / `400`).
-  2. Check rolling rate limit: **max 5 messages / 10s per fan** (`429` before calling AI!).
-  3. Call OpenRouter AI moderation (`422` if abusive; `503` if moderation service fails).
-  4. Insert into `chat_messages` (`APPROVED`).
-  5. Broadcast WS `chat` event.
+  1. Authenticate & authorize (`401` / `403`).
+  2. Validate match ID and JSON body (`400`).
+  3. Synchronous rolling-window rate limit: **max 5 submission attempts / 10s per authenticated user** (`429` with `Retry-After` *before* any async DB/AI call; rejected `422` and unavailable `503` attempts count against the allowance). Single-instance only; distributed Redis enforcement belongs to Phase 12.
+  4. Verify match exists (`404` before calling OpenRouter).
+  5. OpenRouter AI moderation **outside any DB transaction or lock** (`422` if abusive; `503` fail-closed if unconfigured, timed out, rate-limited, malformed, or busy).
+  6. Persist approved message in `chat_messages` (`moderation_status = 'APPROVED'`).
+  7. Broadcast non-ball WS `chat` event post-commit (isolated non-blocking hook + independent chat reconciliation recovery).
 - **Response (`201`):**
   ```json
   {
     "message": {
       "id": "<uuid>",
       "matchId": "demo",
-      "user": { "id": "<uuid>", "name": "Riya" },
+      "authorName": "Riya",
       "text": "What a cover drive!",
-      "createdAt": "..."
+      "createdAt": "2026-12-22T19:00:00.000Z"
     }
   }
   ```
-- **Errors:** `400`, `401`, `404`, `422` abusive content, `429` rate limit exceeded, `503` moderation unavailable.
+- **Errors:** `400` invalid input, `401` missing/invalid auth, `403` unauthorized role, `404` match not found, `422` abusive content (`CHAT_MODERATION_REJECTED`), `429` rate limit exceeded (`CHAT_RATE_LIMITED` + `Retry-After`), `503` moderation unavailable (`MODERATION_UNAVAILABLE`).
+
+#### Additional Public Read Endpoint: `GET /api/matches/:id/chat`
+- **Auth:** Public (independent IP rate limit: `120 req / 60s`).
+- **Query Params:** `limit` (`1..100`, default `50`), optional opaque keyset cursor `before` (load older messages) **or** `after` (reconnect catch-up) — mutually exclusive. Cursors encode microsecond-precision PostgreSQL `(created_at, id)` tuples so concurrent same-millisecond inserts never skip or duplicate.
+- **Response (`200`):** `{ matchId, messages: ChatMessageDto[], hasMore, nextBeforeCursor, nextAfterCursor, latestCursor }` in chronological order (`oldest -> newest`). Returns only `APPROVED` messages and safe public fields. Chat history spans match cycles on the permanent `demo` match.
 
 ### 1.9 Ask the Match
 - **`POST /api/matches/:id/ask`**

@@ -3,6 +3,8 @@ import { createApp } from './app.js';
 import { parseEnv } from './config/env.js';
 import { createDatabase } from './db/prisma.js';
 import { createAuthRateLimiter } from './middleware/auth-rate-limit.js';
+import { createAiModerationConfig } from './modules/ai/index.js';
+import { createChatRateLimiter } from './modules/chat/index.js';
 import {
   DEMO_MATCH_ID,
   ensureMatchInitialized,
@@ -45,14 +47,14 @@ async function main() {
     maxLoginAccountRequests: env.authRateLimitMaxLoginAccount,
     maxConcurrentAuthOps: env.authMaxConcurrentBcrypt,
   });
-
-  const app = createApp({
-    prisma: db.prisma,
-    env,
-    rateLimiter,
-    demoSimulatorService,
+  const chatPostRateLimiter = createChatRateLimiter();
+  const chatReadRateLimiter = createChatRateLimiter({
+    maxRequests: 120,
+    windowMs: 60_000,
+    keyStrategy: 'ip',
+    code: 'CHAT_READ_RATE_LIMITED',
+    message: 'Too many chat history requests. Please slow down.',
   });
-  const server = createServer(app);
 
   // Attach native WebSocket server to the same HTTP server (single public origin/port).
   const wsConfig: WsConfig = {
@@ -71,6 +73,25 @@ async function main() {
   };
   const wsDataAccess = createPrismaWsDataAccess(db.prisma);
   const wsHub = new WebSocketHub(wsDataAccess, wsConfig);
+
+  const aiConfig = createAiModerationConfig(env);
+  console.log(
+    `[ai] Moderation provider=${aiConfig.provider} model=${aiConfig.moderationModel || 'MISSING'} credentials=${aiConfig.apiKey ? 'configured' : 'MISSING'} timeoutMs=${aiConfig.moderationTimeoutMs} maxConcurrent=${aiConfig.moderationMaxConcurrent} maxRpm=${aiConfig.moderationMaxRequestsPerMinute}`,
+  );
+
+  const app = createApp({
+    prisma: db.prisma,
+    env,
+    rateLimiter,
+    chatPostRateLimiter,
+    chatReadRateLimiter,
+    onChatMessageCommitted: (event) => {
+      wsHub.broadcastChatMessage(event);
+    },
+    demoSimulatorService,
+  });
+  const server = createServer(app);
+
   await wsHub.attachSimulator(DEMO_MATCH_ID, demoSimulatorService);
   wsHub.start();
   const wsServer = attachWebSocketServer(server, wsHub, wsDataAccess, wsConfig);
@@ -95,6 +116,8 @@ async function main() {
     }
     await wsServer.close();
     rateLimiter.close();
+    chatPostRateLimiter.close();
+    chatReadRateLimiter.close();
 
     server.close(async (closeErr) => {
       if (closeErr) {

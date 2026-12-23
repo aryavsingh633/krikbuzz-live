@@ -7,8 +7,18 @@ import {
 } from './middleware/auth-rate-limit.js';
 import { createAuthenticate } from './middleware/authenticate.js';
 import { authorize } from './middleware/authorize.js';
+import { createAiClient, createAiModerationConfig } from './modules/ai/index.js';
 import { createAuthRouter } from './modules/auth/auth.routes.js';
 import { createAuthService } from './modules/auth/auth.service.js';
+import {
+  createChatModerator,
+  createChatRateLimiter,
+  createChatRouter,
+  createChatService,
+  type ChatBroadcastEvent,
+  type ChatModerator,
+  type ChatRateLimiter,
+} from './modules/chat/index.js';
 import { createMatchesRouter } from './modules/matches/matches.routes.js';
 import { createMatchesService } from './modules/matches/matches.service.js';
 import { createLeaderboardRouter, createLeaderboardService } from './modules/leaderboard/index.js';
@@ -30,8 +40,27 @@ export interface CreateAppOptions {
     | 'authRateLimitMaxIp'
     | 'authRateLimitMaxLoginAccount'
     | 'authMaxConcurrentBcrypt'
-  >;
+  > &
+    Partial<
+      Pick<
+        AppEnv,
+        | 'aiProvider'
+        | 'groqApiKey'
+        | 'groqBaseUrl'
+        | 'groqModerationModel'
+        | 'openRouterApiKey'
+        | 'openRouterBaseUrl'
+        | 'openRouterModerationModel'
+        | 'aiModerationTimeoutMs'
+        | 'aiModerationMaxConcurrent'
+        | 'aiModerationMaxRequestsPerMinute'
+      >
+    >;
   rateLimiter?: AuthRateLimiter;
+  chatPostRateLimiter?: ChatRateLimiter;
+  chatReadRateLimiter?: ChatRateLimiter;
+  chatModerator?: ChatModerator;
+  onChatMessageCommitted?: (event: ChatBroadcastEvent) => void;
   /** Optional shared SimulatorService for the demo match (ensures API & scheduler share cache). */
   demoSimulatorService?: SimulatorService;
 }
@@ -119,6 +148,56 @@ export function createApp(options: CreateAppOptions = {}) {
       }),
     );
     app.use('/api/matches', createLeaderboardRouter(leaderboardService));
+
+    const aiProvider = options.env.aiProvider ?? 'openrouter';
+    const aiConfig = createAiModerationConfig({
+      aiProvider,
+      groqApiKey: options.env.groqApiKey ?? '',
+      groqBaseUrl: options.env.groqBaseUrl ?? 'https://api.groq.com/openai/v1',
+      groqModerationModel: options.env.groqModerationModel ?? '',
+      openRouterApiKey: options.env.openRouterApiKey ?? '',
+      openRouterBaseUrl: options.env.openRouterBaseUrl ?? 'https://openrouter.ai/api/v1',
+      openRouterModerationModel: options.env.openRouterModerationModel ?? '',
+      aiModerationTimeoutMs: options.env.aiModerationTimeoutMs ?? 10_000,
+      aiModerationMaxConcurrent: options.env.aiModerationMaxConcurrent ?? (aiProvider === 'groq' ? 2 : 8),
+      aiModerationMaxRequestsPerMinute:
+        options.env.aiModerationMaxRequestsPerMinute ?? (aiProvider === 'groq' ? 25 : 120),
+    });
+    const chatModerator =
+      options.chatModerator ??
+      createChatModerator({
+        client: createAiClient(aiConfig),
+        provider: aiConfig.provider,
+        model: aiConfig.moderationModel,
+        timeoutMs: aiConfig.moderationTimeoutMs,
+        maxConcurrent: aiConfig.moderationMaxConcurrent,
+        maxRequestsPerMinute: aiConfig.moderationMaxRequestsPerMinute,
+      });
+    const chatPostRateLimiter = options.chatPostRateLimiter ?? createChatRateLimiter();
+    const chatReadRateLimiter =
+      options.chatReadRateLimiter ??
+      createChatRateLimiter({
+        maxRequests: 120,
+        windowMs: 60_000,
+        keyStrategy: 'ip',
+        code: 'CHAT_READ_RATE_LIMITED',
+        message: 'Too many chat history requests. Please slow down.',
+      });
+    const chatService = createChatService({
+      prisma,
+      moderator: chatModerator,
+      onMessageCommitted: options.onChatMessageCommitted,
+    });
+    app.use(
+      '/api/matches',
+      createChatRouter({
+        chatService,
+        authenticate,
+        authorizeParticipant: authorize('FAN', 'ADMIN'),
+        postRateLimit: chatPostRateLimiter.middleware,
+        readRateLimit: chatReadRateLimiter.middleware,
+      }),
+    );
   }
 
   // Explicit 404 for unknown routes.

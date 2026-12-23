@@ -258,5 +258,12 @@ Because Redis is not introduced until G1, single-leader coordination uses Postgr
 - Every async view implements explicit **Loading** (skeletons), **Empty** (e.g., "No predictions yet for this over"), and **Error** (actionable retry button) states.
 - Connection badge announces transitions via `role="status"` + `aria-live="polite"`.
 - New wicket alerts announced concisely via `aria-live="assertive"` without spamming every dot ball.
+
+---
+
+## 7. Phase 7 Fan Chat & AI Moderation Flow
+- **Modules:** `backend/src/modules/ai/` (reusable OpenRouter `fetch` client, errors, config) and `backend/src/modules/chat/` (validation, rolling rate limit, fail-closed moderation, cursor-paginated persistence, routes).
+- **Pipeline:** Authenticate → validate body (`1–500` Unicode code points, reject control chars & privileged keys) → reserve synchronous rolling-window slot (`5 / 10s` per user; single-instance until Phase 12 Redis) → verify match exists (`404`) → call OpenRouter moderation outside any DB transaction or lock (`422` rejected / `503` fail-closed) → insert `APPROVED` row in `chat_messages` → non-blocking post-commit WS `chat` broadcast (backed by independent 5s `reconcileChat()` sweep + frontend `?after=` catch-up).
+- **Frontend safety:** `ChatPanel.tsx` renders plain React text (never `dangerouslySetInnerHTML`), preserves scroll position when loading older messages, counts Unicode code points, shows `Retry-After` countdown on `429`, and never auto-retries `POST` on network failures.
 - Full keyboard navigation: semantic `<button>`, `<nav>`, `<form>`, visible focus rings, `tablist` / `tab` / `tabpanel` ARIA roles for mobile tabs and scorecard views.
 - High-contrast color tokens for wicket (red), boundary 4 (blue), six 6 (emerald/amber), extra (slate) — never rely on color alone (include text badge `W`, `4`, `6`, `Wd`, `Nb`).

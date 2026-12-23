@@ -1,8 +1,10 @@
+import { useCallback, useRef } from 'react';
 import { Link, useParams } from 'react-router-dom';
+import { ChatPanel } from '../components/ChatPanel';
 import { LeaderboardPanel } from '../components/LeaderboardPanel';
 import { PredictionPanel } from '../components/PredictionPanel';
 import { useMatchStream } from '../hooks/useMatchStream';
-import type { ConnectionStatus } from '../types/realtime';
+import type { ChatStreamEvent, ConnectionStatus } from '../types/realtime';
 
 const STATUS_META: Record<ConnectionStatus, { label: string; dotClass: string; textClass: string }> = {
   connecting: {
@@ -45,6 +47,17 @@ function badgeClass(eventCode: string, isWicket: boolean): string {
 export function LiveMatchPage() {
   const { id } = useParams<{ id: string }>();
   const matchId = id?.trim() || 'demo';
+  const chatListenerRef = useRef<((event: ChatStreamEvent) => void) | null>(null);
+  const handleChatEvent = useCallback((event: ChatStreamEvent) => {
+    chatListenerRef.current?.(event);
+  }, []);
+  const registerChatListener = useCallback(
+    (listener: ((event: ChatStreamEvent) => void) | null) => {
+      chatListenerRef.current = listener;
+    },
+    [],
+  );
+
   const {
     status,
     match,
@@ -52,9 +65,10 @@ export function LiveMatchPage() {
     lastAppliedSeq,
     leaderboardVersion,
     predictionRefreshVersion,
+    chatSyncVersion,
     errorMessage,
     retry,
-  } = useMatchStream({ matchId });
+  } = useMatchStream({ matchId, onChatEvent: handleChatEvent });
   const statusInfo = STATUS_META[status];
   const innings = match?.currentInnings ?? null;
 
@@ -178,6 +192,12 @@ export function LiveMatchPage() {
             <LeaderboardPanel
               matchId={match.id}
               refreshVersion={leaderboardVersion}
+            />
+
+            <ChatPanel
+              matchId={match.id}
+              syncVersion={chatSyncVersion}
+              registerChatListener={registerChatListener}
             />
 
             <section
