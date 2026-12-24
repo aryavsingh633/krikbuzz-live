@@ -6,6 +6,8 @@ export interface MatchesRouterDeps {
   matchesService: MatchesService;
   authenticate: RequestHandler;
   authorizeAdmin: RequestHandler;
+  /** Bounded rolling-window limiter protecting admin manual simulation steps. */
+  simulateRateLimit?: RequestHandler;
 }
 
 export function createMatchesRouter(deps: MatchesRouterDeps): Router {
@@ -15,8 +17,18 @@ export function createMatchesRouter(deps: MatchesRouterDeps): Router {
   router.get('/', controller.listMatches);
   router.get('/:id/scorecard', controller.getScorecard);
   router.get('/:id/balls', controller.getBalls);
-  // Restricted strictly to ADMIN via server-side RBAC middleware.
-  router.post('/:id/simulate', deps.authenticate, deps.authorizeAdmin, controller.simulate);
+  // Restricted strictly to ADMIN via server-side RBAC middleware + bounded rate limiter.
+  if (deps.simulateRateLimit) {
+    router.post(
+      '/:id/simulate',
+      deps.authenticate,
+      deps.authorizeAdmin,
+      deps.simulateRateLimit,
+      controller.simulate,
+    );
+  } else {
+    router.post('/:id/simulate', deps.authenticate, deps.authorizeAdmin, controller.simulate);
+  }
 
   return router;
 }

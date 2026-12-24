@@ -4,9 +4,10 @@ import { parseEnv } from './config/env.js';
 import { createDatabase } from './db/prisma.js';
 import { createAuthRateLimiter } from './middleware/auth-rate-limit.js';
 import {
-  AiBudgetManager,
+  assessCommentaryCapacity,
   createAiClient,
   createAiModerationConfig,
+  DurableAiBudgetManager,
 } from './modules/ai/index.js';
 import { createChatRateLimiter } from './modules/chat/index.js';
 import {
@@ -94,7 +95,7 @@ async function main() {
   const wsHub = new WebSocketHub(wsDataAccess, wsConfig);
 
   const aiConfig = createAiModerationConfig(env);
-  const aiBudget = new AiBudgetManager({
+  const aiBudget = new DurableAiBudgetManager(db.prisma, {
     provider: aiConfig.provider,
     maxRequestsPerMinute: env.aiGlobalMaxRequestsPerMinute,
     maxRequestsPerDay: env.aiGlobalMaxRequestsPerDay,
@@ -105,32 +106,34 @@ async function main() {
     interactiveReservedRpd: env.aiInteractiveReservedRpd,
     interactiveReservedTpd: env.aiInteractiveReservedTpd,
   });
-  // Approximate lower-bound daily awareness from completed commentary batches (NOT exact usage).
-  // Moderation, Ask the Match, and failed provider calls are not persisted in the current schema.
-  const recentCommentaryRows = await db.prisma.aiCommentary.findMany({
-    where: { createdAt: { gte: new Date(Date.now() - 86_400_000) } },
-    select: { createdAt: true },
-    orderBy: { createdAt: 'desc' },
-    take: env.aiGlobalMaxRequestsPerDay * env.aiCommentaryBatchSize,
-  });
-  const sampledBatchTimestamps = recentCommentaryRows
-    .filter((_, idx) => idx % env.aiCommentaryBatchSize === 0)
-    .map((r) => r.createdAt);
-  aiBudget.seedRecentDailyUsage(sampledBatchTimestamps);
-  if (sampledBatchTimestamps.length > 0) {
-    console.log(
-      `[ai-budget] Startup estimate seeded with ${sampledBatchTimestamps.length} commentary batch call(s) (moderation/Ask/failed calls are not durable without an ai_usage_events table).`,
-    );
-  }
+  // Reclaim any abandoned in-flight reservations conservatively as UNKNOWN & prune expired rows.
+  const reclaimedCount = await aiBudget.reconcileAbandonedReservations();
+  const prunedCount = await aiBudget.pruneExpired();
+  const usageSnap = await aiBudget.snapshotAsync();
+  console.log(
+    `[ai-budget] durable=true provider=${usageSnap.provider} req24h=${usageSnap.requestsLastDay}/${usageSnap.maxRequestsPerDay} tokens24h=${usageSnap.tokensLastDay}/${usageSnap.maxTokensPerDay} active=${usageSnap.activeConcurrent}/${usageSnap.maxConcurrent} reclaimedAbandoned=${reclaimedCount} prunedExpired=${prunedCount}`,
+  );
 
   const commentaryModel =
     env.aiProvider === 'groq' ? env.groqCommentaryModel : env.openRouterCommentaryModel;
   const askModel = env.aiProvider === 'groq' ? env.groqAskModel : env.openRouterAskModel;
   const backgroundRpm = Math.max(0, env.aiGlobalMaxRequestsPerMinute - env.aiInteractiveReservedRpm);
-  const backgroundRpd = Math.max(0, env.aiGlobalMaxRequestsPerDay - env.aiInteractiveReservedRpd);
+  const capacity = assessCommentaryCapacity({
+    simulatorIntervalMs: env.simulatorIntervalMs,
+    batchSize: env.aiCommentaryBatchSize,
+    maxRequestsPerDay: env.aiGlobalMaxRequestsPerDay,
+    maxTokensPerDay: env.aiGlobalMaxTokensPerDay,
+    interactiveReservedRpd: env.aiInteractiveReservedRpd,
+    interactiveReservedTpd: env.aiInteractiveReservedTpd,
+  });
   console.log(
-    `[ai] provider=${aiConfig.provider} credentials=${aiConfig.apiKey ? 'configured' : 'MISSING'} modModel=${aiConfig.moderationModel || 'MISSING'} commModel=${commentaryModel || 'MISSING'} askModel=${askModel || 'MISSING'} commEnabled=${env.aiCommentaryEnabled} commBatchSize=${env.aiCommentaryBatchSize} commBatchWaitMs=${env.aiCommentaryBatchWaitMs} commMaxConcurrent=${env.aiCommentaryMaxConcurrent} commTimeoutMs=${env.aiCommentaryTimeoutMs} commMaxAttempts=${env.aiCommentaryMaxAttempts} globalRpm=${env.aiGlobalMaxRequestsPerMinute} bgRpmCap=${backgroundRpm} bgRpdCap=${backgroundRpd}`,
+    `[ai] provider=${aiConfig.provider} credentials=${aiConfig.apiKey ? 'configured' : 'MISSING'} modModel=${aiConfig.moderationModel || 'MISSING'} commModel=${commentaryModel || 'MISSING'} askModel=${askModel || 'MISSING'} commEnabled=${env.aiCommentaryEnabled} commBatchSize=${env.aiCommentaryBatchSize} commBatchWaitMs=${env.aiCommentaryBatchWaitMs} commMaxConcurrent=${env.aiCommentaryMaxConcurrent} commTimeoutMs=${env.aiCommentaryTimeoutMs} commMaxAttempts=${env.aiCommentaryMaxAttempts} globalRpm=${env.aiGlobalMaxRequestsPerMinute} bgRpmCap=${backgroundRpm} bgRpdCap=${capacity.backgroundRpdCap} bgTpdCap=${capacity.backgroundTpdCap}`,
   );
+  if (env.aiCommentaryEnabled && !capacity.supportsContinuousCoverage) {
+    console.warn(
+      `[ai-capacity] WARNING: configured quota covers ~${capacity.requestCoveragePct}% of daily commentary batches (${capacity.backgroundRpdCap}/${capacity.dailyBatchesWithRetries}) and ~${capacity.tokenCoveragePct}% of estimated daily tokens (${capacity.backgroundTpdCap}/${capacity.estimatedDailyTokens}) at ${env.simulatorIntervalMs}ms cadence. Continuous 24/7 AI commentary requires higher provider quota or an approved sampling policy.`,
+    );
+  }
 
   const commentaryService = createCommentaryService({
     client: createAiClient(aiConfig),
@@ -198,6 +201,7 @@ async function main() {
     chatPostRateLimiter.close();
     chatReadRateLimiter.close();
     askRateLimiter.close();
+    aiBudget.close();
 
     server.close(async (closeErr) => {
       if (closeErr) {

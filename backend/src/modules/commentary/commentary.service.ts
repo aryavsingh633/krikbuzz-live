@@ -1,4 +1,9 @@
-import { AiProviderError, type AiBudgetManager, type AiClient } from '../ai/index.js';
+import {
+  AiProviderError,
+  type AiClient,
+  type AiQuotaController,
+  type AiReservationSettleInput,
+} from '../ai/index.js';
 import type { ClaimedCommentaryJob } from './commentary.types.js';
 import {
   parseCommentaryBatchResponse,
@@ -61,7 +66,7 @@ export interface CreateCommentaryServiceOptions {
   client: AiClient;
   model: string;
   timeoutMs: number;
-  budget?: AiBudgetManager;
+  budget?: AiQuotaController;
 }
 
 /**
@@ -88,7 +93,9 @@ export function createCommentaryService(
 
       // Estimate tokens conservatively including low-effort reasoning headroom.
       const estimatedTokens = 280 + jobs.length * 160;
-      const reservation = budget ? budget.tryAcquire('commentary', estimatedTokens) : null;
+      const reservation = budget
+        ? await budget.tryAcquireAsync('commentary', estimatedTokens, model)
+        : null;
       if (reservation && !reservation.allowed) {
         return {
           accepted: new Map(),
@@ -123,7 +130,7 @@ export function createCommentaryService(
         targetRuns: payload.targetRuns,
       }));
 
-      let usedTokens: number | undefined;
+      let settlement: AiReservationSettleInput = { outcome: 'UNKNOWN' };
       try {
         const result = await client.completeChat({
           model,
@@ -138,7 +145,11 @@ export function createCommentaryService(
           timeoutMs,
           responseFormat: COMMENTARY_JSON_SCHEMA,
         });
-        usedTokens = result.totalTokens;
+        settlement = {
+          outcome: 'SUCCEEDED',
+          actualTokens: result.totalTokens,
+          statusCode: 200,
+        };
 
         const parsed = parseCommentaryBatchResponse(result.content, expectedSeqs, client.provider);
         const accepted = new Map<number, { text: string; model: string }>();
@@ -167,6 +178,13 @@ export function createCommentaryService(
         };
       } catch (err) {
         if (err instanceof AiProviderError) {
+          const isUnknown =
+            err.code === 'AI_TIMEOUT' || err.code === 'AI_NETWORK_ERROR';
+          settlement = {
+            outcome: isUnknown ? 'UNKNOWN' : 'FAILED',
+            statusCode: err.statusCode,
+            retryAfterMs: err.retryAfterMs,
+          };
           if (err.code === 'AI_RATE_LIMITED') {
             budget?.recordProviderRateLimit(err.retryAfterMs);
           }
@@ -197,7 +215,11 @@ export function createCommentaryService(
         };
       } finally {
         if (reservation?.allowed) {
-          reservation.reservation.release(usedTokens);
+          if (reservation.reservation.settle) {
+            await reservation.reservation.settle(settlement);
+          } else {
+            reservation.reservation.release(settlement.actualTokens);
+          }
         }
       }
     },

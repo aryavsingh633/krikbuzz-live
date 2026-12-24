@@ -109,7 +109,33 @@
 
 ---
 
-## 4. Measurable Acceptance Criteria Summary
+## 4. Phase 10 Verified Benchmarks (`krikbuzz_test`, Local Single-Host)
+
+### 4.1 WebSocket Load Comparison Table
+Latency is measured from post-commit `onDeliveryCommitted` timestamp to parsed `ball` frame receipt over loopback TCP. *(Single-host loopback benchmarks — not public network SLAs.)*
+
+| Scenario | Clients | Interval | Expected / Received | Missing / Dupes / OOO | Latency (min / avg / p50 / p95 / p99 / max) | > 1s | Peak PG Conns | RSS (start → end) |
+|---|---|---|---|---|---|---|---|---|
+| **A — Official + Durable AI Ledger** (`bench-phase8.ts`, `ai_usage_events`) | 50 | 2,000 ms | 3,000 / 3,000 | 0 / 0 / 0 | 6 / 9.84 / 9 / 15 / 22 / **24 ms** | 0 | — | 246.32 → 196.72 MB |
+| **B — Capacity** (`ws-scale-phase10.ts`) | 100 | 500 ms | 6,000 / 6,000 | 0 / 0 / 0 | 8 / 13.14 / 12 / 23 / 31 / **35 ms** | 0 | 10 | 224.78 → 179.00 MB |
+| **C1 — Stress** (`ws-scale-phase10.ts`) | 250 | 500 ms | 15,000 / 15,000 | 0 / 0 / 0 | 9 / 16.73 / 16 / 26 / 29 / **32 ms** | 0 | 10 | 228.52 → 210.93 MB |
+| **C2 — Stress** (`ws-scale-phase10.ts`) | 500 | 500 ms | 30,000 / 30,000 | 0 / 0 / 0 | 12 / 23.82 / 22 / 38 / 56 / **68 ms** | 0 | 10 | 229.63 → 216.29 MB |
+
+### 4.2 Prediction Settlement & Leaderboard Aggregation (`audit-phase10-db.ts`)
+- **100 predictions** (actual eligible `Cycle #1, Inn 1, Over 2`): delivery + settlement tx **`25.78 ms`**, leaderboard query **`7.89 ms`**.
+- **1,000 predictions** (actual eligible `Cycle #1, Inn 1, Over 2`): delivery + settlement tx **`35.75 ms`**, leaderboard query **`7.79 ms`**.
+
+### 4.3 `EXPLAIN (ANALYZE, BUFFERS)` Summary
+- **Index-backed (< 1.5 ms):** Ball history/WS replay (`0.076 ms`), prediction settlement (`0.184 ms`), leaderboard aggregation over 1,000 rows (`1.480 ms`), commentary recovery (`0.036 ms`), AI job claim (`0.067 ms` via `ai_jobs_active_queue_idx`), Ask stats (`0.131 ms`).
+- **Optimization applied:** Scorecard delivery query (`getScorecard`) initially showed `Seq Scan` filtering by `match_cycle_id` alone (`0.205 ms` on small test table). Updated to filter `WHERE b.innings_id = ANY($1::uuid[])` so PostgreSQL reuses the existing composite index with zero migration; optional `(match_cycle_id, seq)` index documented in `database-design.md`.
+
+### 4.4 Simulator Soak Verification (`soak-phase10.ts`)
+- **Full 30-minute unattended run (`soak-p10-0becdeec`, 0 clients, `2,000 ms` cadence):** **`900`** committed balls, `min=1902 ms`, **`avg=2001.2 ms`**, `p95=2012 ms`, `p99=2024 ms`, **`max=2073 ms`**, **`0`** intervals `> 3,000 ms`, **`0`** sequence gaps, **`0`** duplicates, **`3`** completed match cycles (`seq=251`, `480`, `733`, plus Cycle 4 Innings 2 at `seq=861`), `pendingAiJobs=0`, CPU **`17.12 s user / 1.10 s system`** (~1% single-core), RSS **`224.83 → 212.75 MB`**, `dbGrowthBytes=229,376` (`224 KB` ≈ `255 B/ball` ≈ `~10.5 MB/day` without commentary/AI jobs). Graceful lease release verified (`epoch=1`).
+- **Prior 2-minute smoke run:** `60` balls, `avg=2000.4 ms`, `max=2022 ms`, `0` intervals `> 3,000 ms`.
+
+---
+
+## 5. Measurable Acceptance Criteria Summary
 
 | Req | Measurable Pass Threshold |
 |---|---|

@@ -76,9 +76,18 @@ All figures below are **rough pre-measurement planning estimates** assuming 2.0s
 - `OPENROUTER_API_KEY`, `AI_COMMENTARY_MODEL`, `AI_MODERATION_MODEL`, `AI_ASK_MODEL`, `AI_COMMENTARY_ENABLED`, `AI_COMMENTARY_MAX_RPM`
 - `ADMIN_EMAIL`, `ADMIN_PASSWORD` (used during initial seed only)
 
-### Mandatory Pre-Deployment AI Follow-Up Items (from Phase 8 Audit)
-- **Durable AI quota accounting:** Current `AiBudgetManager` counters are in-memory and reset on restart (seeding only approximates completed commentary batches and misses moderation, Ask the Match, and failed provider attempts). Implement durable tracking (`ai_usage_events` migration proposed in `docs/database-design.md`, or Redis when scaling horizontally) prior to production launch.
-- **Continuous commentary capacity:** Groq free tier (`30 RPM`, `1,000 RPD`, `8,000 TPM`, `200,000 TPD`) cannot support uninterrupted 24/7 commentary at a 2s delivery cadence (~43,200 balls/day, ~8,640 5-ball batches/day). Upgrade to sufficient paid quota or configure/document an approved commentary sampling/throttling policy before deployment.
+### Pre-Deployment AI Status & Remaining Provider Capacity Requirement (Phase 10 Hardening)
+- **Durable AI quota accounting — IMPLEMENTED:** `DurableAiBudgetManager` persists reservations, actual tokens, failed calls, retries, HTTP 429 cooldowns, and conservative `UNKNOWN` crash recoveries in PostgreSQL `ai_usage_events` (migration `20261223195939_add_durable_ai_usage_events`).
+- **Continuous commentary capacity math (`2.0s` cadence, `batchSize=5`):**
+  - Daily deliveries: `86,400 / 2 = 43,200` deliveries/day.
+  - Daily commentary batches: `43,200 / 5 = 8,640` requests/day (~`9,504` with 10% retry overhead).
+  - Estimated daily commentary tokens (`280 + batchSize * 160 = 1,080` tokens/batch, matching `createCommentaryService` estimator): **~10.26M tokens/day** (before interactive moderation and Ask traffic).
+  - **Gap vs. Groq free tier (`30 RPM`, `1,000 RPD`, `8,000 TPM`, `200,000 TPD`, reserving `300 RPD` / `40,000 TPD` interactive):** Free-tier background reserve (`600 RPD` / `140,000 TPD`) covers **`6.3%` of daily batches** and **`1.4%` of estimated daily tokens**. Startup diagnostics (`assessCommentaryCapacity`) now log this shortfall explicitly when commentary is enabled.
+  - **Practical options (approval required before changing provider/billing):**
+    1. *Paid tier / higher quota* sized for ≥10,000 RPD & ≥11M+ TPD (keeps 100% live AI commentary coverage).
+    2. *Approved sampling policy* (e.g., key moments: wickets, boundaries, end-of-over summaries) while keeping free-tier reserves for moderation and Ask.
+    3. *Larger batch size* (`batchSize=10` halves RPD to ~4,320/day, still above free-tier RPD/TPD).
+  - Never silently sample deliveries or substitute deterministic play-by-play text as AI commentary.
 
 ---
 
@@ -110,18 +119,23 @@ All figures below are **rough pre-measurement planning estimates** assuming 2.0s
 
 ## 6. Scaling Analysis: What Breaks First at 100,000 Connected Fans?
 
-If traffic jumps from 50 fans to **100,000 concurrent fans**, bottlenecks appear roughly in this order:
+*(Clearly separating **measured** single-host loopback benchmarks from **theoretical** 100k estimates.)*
 
-1. **Single-process WS memory & file descriptors (~10k–40k sockets/node):**
-   - Each idle TLS/WS connection uses ~20–50 KB across kernel buffers + Node heap (100k ≈ 2–5+ GB RAM just for sockets). Default Linux `ulimit -n` and Nginx `worker_connections` must be raised heavily.
-2. **Fan-out CPU & event-loop blocking:**
-   - Synchronously calling `JSON.stringify` + `ws.send()` 100,000 times inside one Node.js event loop blocks ticks and pushes delivery latency past 1,000 ms. (Even pre-serializing the JSON payload **once** per ball helps hugely before scaling horizontally!)
-3. **PostgreSQL read pressure on reconnect storms:**
-   - If 100k clients drop during a blip and simultaneously reconnect with `?since=N`, 100k `SELECT` queries slam PostgreSQL. (Mitigated by short in-memory ring buffer cache of the last ~500 balls per match + jittered client reconnect backoff.)
-4. **Nginx single-box TCP/bandwidth limits:**
-   - Single EC2 instance egress bandwidth and TLS termination saturate at tens of thousands of simultaneous streams.
-5. **In-memory chat rate limiter inconsistency across replicas:**
-   - Running multiple backend replicas splits the in-memory `5 msgs / 10s` Map, allowing a user to bypass limits by hitting different replicas.
+- **Measured local baseline (Phase 10, `ws-scale-phase10.ts`):** `500` concurrent native `ws` clients delivered `30,000/30,000` messages at `4×` normal cadence (`500ms`) with `max=68ms`, `RSS=216 MB`, `peakPgConnections=10`.
+- **Theoretical bottlenecks at 100,000 concurrent fans (in order of failure):**
+  1. **Single-process WS memory, file descriptors & TLS (~10k–40k sockets/node):** Each idle TLS/WS socket uses ~20–50 KB across kernel + Node buffers (100k ≈ **2–5+ GB RAM** just for sockets). Default Linux `ulimit -n` and Nginx `worker_connections` fail first.
+  2. **Fan-out CPU & event-loop blocking:** Calling `ws.send()` 100,000 times inside one Node.js loop blocks ticks past 1,000 ms (pre-serializing JSON once per ball helps, but horizontal fan-out is mandatory).
+  3. **Egress network bandwidth:** At ~1 KB JSON/ball × 0.5 balls/s × 100,000 fans = **~50 MB/s (~400 Mbps)** sustained egress (spikes much higher on reconnect storms).
+  4. **PostgreSQL reconnect storms:** Simultaneous `?since=N` replays from 100k clients saturate the DB pool unless fronted by a short per-match in-memory ring buffer + jittered reconnect backoff + read replicas.
+  5. **In-memory rate limiters & AI quotas:** Multiple backend replicas split in-memory Maps (`5/10s` chat limiter, `AiBudgetManager`, `simulate` limiter), allowing bypasses until moved to **Redis** (planned Phase 12 / G1).
+  6. **AI provider quotas & chat moderation throughput:** Even if only 1% of 100k fans chat once per minute (`1,000 msgs/min`), external LLM moderation exceeds single-key free-tier quotas immediately.
+  7. **Leaderboard computation:** Single-snapshot SQL `RANK() OVER (...)` handles 1,000 settled rows in **`1.48 ms`** (measured), but 100k active predictors require materialized/cached top-N leaderboard snapshots invalidated on over settlement.
+  8. **Single-instance failure risk:** One backend box restarting drops all active sockets simultaneously (mitigated by load balancer + ≥2 replicas + Redis pub/sub G1).
+
+### Recommended Scaling Path (Architecture Ready, Not Implemented in Phase 10)
+1. **Tier 1 (up to ~2k fans):** Single EC2 + Nginx + pre-serialized broadcasts + raised `ulimit -n` + read-through cache for last 500 balls.
+2. **Tier 2 (2k–20k fans):** **Phase 12 G1** — Redis pub/sub across 2–4 backend replicas, Redis-backed rate limiters & durable `ai_usage_events`, cached leaderboard snapshot per over.
+3. **Tier 3 (100k+ fans):** Dedicated WS gateway fleet behind ALB/NLB, Redis Cluster/pub-sub fan-out, PostgreSQL primary + read replicas, high-tier/batched moderation pipeline, CDN for static SPA assets.
 6. **How G1 (Redis Pub/Sub) addresses multi-instance scaling:**
    - Run multiple backend WS nodes behind a load balancer / Nginx upstream (`ip_hash` not required!).
    - The single simulator leader (still coordinated by the PostgreSQL lease!) commits a delivery once, then publishes the serialized event to Redis channel `match:demo`.

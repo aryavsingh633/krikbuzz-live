@@ -39,10 +39,22 @@ erDiagram
 
 ---
 
-### Optional Future Proposal (Requires Approval — Not Migrated): `ai_usage_events`
-Current single-instance quota accounting resets in memory on backend restart (startup approximates completed commentary batches from `ai_commentary` rows, which omits moderation, Ask the Match, and failed provider calls). For exact durable cross-restart quota tracking without Redis, a future approved migration may add:
-- `ai_usage_events(id UUID PK, provider VARCHAR(20), feature VARCHAR(20), model VARCHAR(100), status_code SMALLINT NULL, total_tokens INT NOT NULL DEFAULT 0, succeeded BOOLEAN NOT NULL, created_at TIMESTAMPTZ(6) NOT NULL DEFAULT now())`
-- Index: `(provider, created_at DESC)` (prune rows older than 7 days via periodic maintenance).
+### Implemented in Phase 10 Hardening (`20261223195939_add_durable_ai_usage_events`): `ai_usage_events`
+Durable single- and multi-instance AI quota ledger backing `DurableAiBudgetManager` across `commentary`, `moderation`, `ask`, failed requests, retries, and unknown outcomes.
+
+- **Table:** `ai_usage_events(id UUID PK, provider VARCHAR(20), feature AiUsageFeature, model VARCHAR(100), outcome AiUsageOutcome, estimated_tokens INT, actual_tokens INT NULL, accounted_tokens INT, status_code SMALLINT NULL, retry_after_ms INT NULL, lease_until TIMESTAMPTZ(6), created_at TIMESTAMPTZ(6), completed_at TIMESTAMPTZ(6) NULL)`.
+- **Indexes:** `(provider, created_at DESC)`, `(outcome, lease_until)`.
+- **CHECK constraints:** `provider IN ('groq','openrouter')`, non-negative token counts, `status_code` `100..599`, `retry_after_ms >= 0`.
+- **Atomic reservation:** Serializes on `pg_advisory_xact_lock(hashtext('ai_budget:' || provider))`, reclaims expired `RESERVED` rows conservatively as `UNKNOWN`, enforces RPM/RPD/TPM/TPD/concurrency + interactive reserves + durable HTTP 429 cooldowns, inserts `RESERVED` and **commits before external HTTP I/O**. Outcome/actual tokens settle in a separate `UPDATE` afterward.
+- **Retention:** `pruneExpired(7)` deletes terminal rows (`outcome <> 'RESERVED'`) older than 7 days in bounded 5,000-row batches on startup and hourly.
+- **Security:** Never stores API keys, prompts, fan messages, or raw provider response bodies.
+
+### Optional Future Proposal (Not Migrated): Scorecard Cycle Index `ball_deliveries(match_cycle_id, seq)`
+Phase 10 `EXPLAIN ANALYZE` showed `getScorecard` filtering by `match_cycle_id` alone performs a `Seq Scan` on `ball_deliveries`. Phase 10 mitigated this immediately with zero migration by filtering `WHERE b.innings_id = ANY($1::uuid[])` (reusing the existing composite index on `ball_deliveries(innings_id, over_number, delivery_index_in_over)`). If multi-cycle analytics queries later filter by `match_cycle_id` directly, consider adding:
+```sql
+CREATE INDEX CONCURRENTLY ball_deliveries_match_cycle_seq_idx
+  ON ball_deliveries (match_cycle_id, seq);
+```
 
 ---
 

@@ -14,7 +14,7 @@ import type { AddressInfo } from 'node:net';
 import WebSocket from 'ws';
 import { createApp } from '../src/app.js';
 import { createDatabase } from '../src/db/prisma.js';
-import { AiBudgetManager, createAiClient } from '../src/modules/ai/index.js';
+import { createAiClient, DurableAiBudgetManager } from '../src/modules/ai/index.js';
 import { createAskIntentClassifier } from '../src/modules/ask/index.js';
 import { createChatModerator } from '../src/modules/chat/index.js';
 import {
@@ -137,15 +137,23 @@ async function main() {
     }
   };
 
-  const budget = new AiBudgetManager({
-    provider: 'groq',
-    maxRequestsPerMinute: 25,
-    maxRequestsPerDay: 900,
-    maxTokensPerMinute: 7_000,
-    maxConcurrent: 2,
-    interactiveReservedRpm: 10,
-    interactiveReservedRpd: 300,
-  });
+  const budget = new DurableAiBudgetManager(
+    db.prisma,
+    {
+      provider: 'groq',
+      maxRequestsPerMinute: 25,
+      maxRequestsPerDay: 900,
+      maxTokensPerMinute: 7_000,
+      maxTokensPerDay: 180_000,
+      maxConcurrent: 2,
+      interactiveReservedRpm: 10,
+      interactiveReservedRpd: 300,
+      interactiveReservedTpd: 40_000,
+    },
+    { pruneIntervalMs: 0 },
+  );
+  // Start benchmark from a clean groq window in krikbuzz_test.
+  await db.prisma.aiUsageEvent.deleteMany({ where: { provider: 'groq' } });
 
   const sharedClient = createAiClient(
     { provider: 'groq', apiKey: 'mock-key', baseUrl: 'https://api.groq.com/openai/v1' },
@@ -415,7 +423,7 @@ async function main() {
   await new Promise((r) => setTimeout(r, 1_500));
 
   const queueStats = await commentaryWorker.getStats();
-  const budgetSnap = budget.snapshot();
+  const budgetSnap = await budget.snapshotAsync();
   const rssEndMb = process.memoryUsage().rss / (1024 * 1024);
 
   const persistedPredictions =
@@ -604,6 +612,8 @@ async function main() {
   await db.prisma.matchCycle.deleteMany({ where: { matchId } });
   await db.prisma.match.deleteMany({ where: { id: matchId } });
   await db.prisma.user.deleteMany({ where: { id: { in: fans.map((f) => f.id) } } });
+  await db.prisma.aiUsageEvent.deleteMany({ where: { provider: 'groq' } });
+  budget.close();
   await db.disconnect();
 
   if (unmoderatedPersisted > 0 || !dbChatMatchesHttp201 || !wsChatMatchesHttp201) {

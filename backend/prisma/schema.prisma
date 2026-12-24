@@ -84,6 +84,19 @@ enum AiJobStatus {
   FAILED
 }
 
+enum AiUsageFeature {
+  MODERATION @map("moderation")
+  COMMENTARY @map("commentary")
+  ASK        @map("ask")
+}
+
+enum AiUsageOutcome {
+  RESERVED
+  SUCCEEDED
+  FAILED
+  UNKNOWN
+}
+
 /// Application user account. Public signup always assigns Role.FAN server-side.
 /// Email is stored lowercased and trimmed (enforced by both app logic and DB CHECK constraint).
 model User {
@@ -408,4 +421,27 @@ model AiJob {
   completedAt  DateTime?   @map("completed_at") @db.Timestamptz(6)
 
   @@map("ai_jobs")
+}
+
+/// Durable provider usage & quota ledger surviving restarts across commentary,
+/// chat moderation, Ask the Match, retries, failed calls, and unknown outcomes.
+/// NEVER stores API keys, prompts, fan messages, or raw provider response bodies.
+model AiUsageEvent {
+  id              String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  provider        String         @db.VarChar(20)
+  feature         AiUsageFeature
+  model           String         @db.VarChar(100)
+  outcome         AiUsageOutcome @default(RESERVED)
+  estimatedTokens Int            @map("estimated_tokens")
+  actualTokens    Int?           @map("actual_tokens")
+  accountedTokens Int            @map("accounted_tokens")
+  statusCode      Int?           @map("status_code") @db.SmallInt
+  retryAfterMs    Int?           @map("retry_after_ms")
+  leaseUntil      DateTime       @map("lease_until") @db.Timestamptz(6)
+  createdAt       DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  completedAt     DateTime?      @map("completed_at") @db.Timestamptz(6)
+
+  @@index([provider, createdAt(sort: Desc)])
+  @@index([outcome, leaseUntil])
+  @@map("ai_usage_events")
 }

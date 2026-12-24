@@ -8,9 +8,10 @@ import {
 import { createAuthenticate } from './middleware/authenticate.js';
 import { authorize } from './middleware/authorize.js';
 import {
-  AiBudgetManager,
   createAiClient,
   createAiModerationConfig,
+  DurableAiBudgetManager,
+  type AiQuotaController,
 } from './modules/ai/index.js';
 import {
   createAskIntentClassifier,
@@ -87,10 +88,11 @@ export interface CreateAppOptions {
       >
     >;
   rateLimiter?: AuthRateLimiter;
+  simulateRateLimiter?: ChatRateLimiter;
   chatPostRateLimiter?: ChatRateLimiter;
   chatReadRateLimiter?: ChatRateLimiter;
   askRateLimiter?: ChatRateLimiter;
-  aiBudget?: AiBudgetManager;
+  aiBudget?: AiQuotaController;
   chatModerator?: ChatModerator;
   askIntentClassifier?: AskIntentClassifier;
   getCommentaryStatus?: () => Promise<CommentaryRuntimeStatus>;
@@ -165,12 +167,22 @@ export function createApp(options: CreateAppOptions = {}) {
     const matchesService = createMatchesService(prisma, getSimulatorService);
     const predictionsService = createPredictionsService(prisma);
     const leaderboardService = createLeaderboardService(prisma);
+    const simulateRateLimiter =
+      options.simulateRateLimiter ??
+      createChatRateLimiter({
+        maxRequests: 30,
+        windowMs: 60_000,
+        keyStrategy: 'user',
+        code: 'SIMULATE_RATE_LIMITED',
+        message: 'Too many manual simulation requests. Please wait before trying again.',
+      });
     app.use(
       '/api/matches',
       createMatchesRouter({
         matchesService,
         authenticate,
         authorizeAdmin: authorize('ADMIN'),
+        simulateRateLimit: simulateRateLimiter.middleware,
       }),
     );
     app.use(
@@ -197,26 +209,32 @@ export function createApp(options: CreateAppOptions = {}) {
       aiModerationMaxRequestsPerMinute:
         options.env.aiModerationMaxRequestsPerMinute ?? (aiProvider === 'groq' ? 25 : 120),
     });
-    const aiBudget =
+    const aiBudget: AiQuotaController =
       options.aiBudget ??
-      new AiBudgetManager({
-        provider: aiConfig.provider,
-        maxRequestsPerMinute:
-          options.env.aiGlobalMaxRequestsPerMinute ?? (aiProvider === 'groq' ? 25 : 120),
-        maxRequestsPerDay:
-          options.env.aiGlobalMaxRequestsPerDay ?? (aiProvider === 'groq' ? 900 : 10_000),
-        maxTokensPerMinute:
-          options.env.aiGlobalMaxTokensPerMinute ?? (aiProvider === 'groq' ? 7_000 : 100_000),
-        maxTokensPerDay:
-          options.env.aiGlobalMaxTokensPerDay ?? (aiProvider === 'groq' ? 180_000 : 5_000_000),
-        maxConcurrent: options.env.aiGlobalMaxConcurrent ?? (aiProvider === 'groq' ? 2 : 8),
-        interactiveReservedRpm:
-          options.env.aiInteractiveReservedRpm ?? (aiProvider === 'groq' ? 10 : 30),
-        interactiveReservedRpd:
-          options.env.aiInteractiveReservedRpd ?? (aiProvider === 'groq' ? 300 : 2_000),
-        interactiveReservedTpd:
-          options.env.aiInteractiveReservedTpd ?? (aiProvider === 'groq' ? 40_000 : 500_000),
-      });
+      new DurableAiBudgetManager(
+        prisma,
+        {
+          provider: aiConfig.provider,
+          maxRequestsPerMinute:
+            options.env.aiGlobalMaxRequestsPerMinute ?? (aiProvider === 'groq' ? 25 : 120),
+          maxRequestsPerDay:
+            options.env.aiGlobalMaxRequestsPerDay ?? (aiProvider === 'groq' ? 900 : 10_000),
+          maxTokensPerMinute:
+            options.env.aiGlobalMaxTokensPerMinute ?? (aiProvider === 'groq' ? 7_000 : 100_000),
+          maxTokensPerDay:
+            options.env.aiGlobalMaxTokensPerDay ?? (aiProvider === 'groq' ? 180_000 : 5_000_000),
+          maxConcurrent: options.env.aiGlobalMaxConcurrent ?? (aiProvider === 'groq' ? 2 : 8),
+          interactiveReservedRpm:
+            options.env.aiInteractiveReservedRpm ?? (aiProvider === 'groq' ? 10 : 30),
+          interactiveReservedRpd:
+            options.env.aiInteractiveReservedRpd ?? (aiProvider === 'groq' ? 300 : 2_000),
+          interactiveReservedTpd:
+            options.env.aiInteractiveReservedTpd ?? (aiProvider === 'groq' ? 40_000 : 500_000),
+        },
+        // Timer disabled inside createApp() so test servers never leak handles;
+        // server.ts owns the scheduled hourly retention pruner.
+        { pruneIntervalMs: 0 },
+      );
     const sharedAiClient = createAiClient(aiConfig);
     const chatModerator =
       options.chatModerator ??

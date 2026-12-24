@@ -18,10 +18,94 @@ export interface AiBudgetConfig {
   readonly featureMaxRpm?: Partial<Record<AiFeature, number>>;
 }
 
+export type AiUsageOutcomeKind = 'SUCCEEDED' | 'FAILED' | 'UNKNOWN';
+
+export interface AiReservationSettleInput {
+  readonly outcome: AiUsageOutcomeKind;
+  readonly actualTokens?: number;
+  readonly statusCode?: number | null;
+  readonly retryAfterMs?: number | null;
+}
+
 export interface AiBudgetReservation {
   readonly feature: AiFeature;
   readonly estimatedTokens: number;
+  readonly eventId?: string;
+  /** Reconciles token usage synchronously (in-memory) or asynchronously (durable ledger). */
   release(actualTokens?: number): void;
+  /** Settles outcome, status code, retryAfterMs, and actual token usage durably when supported. */
+  settle?(input: AiReservationSettleInput): Promise<void>;
+}
+
+export interface AiQuotaController {
+  tryAcquireAsync(
+    feature: AiFeature,
+    estimatedTokens: number,
+    model?: string,
+  ): Promise<AiBudgetAcquireResult | AiBudgetDeniedResult>;
+  recordProviderRateLimit(retryAfterMs?: number | null): void;
+  snapshotAsync(): Promise<AiBudgetSnapshot>;
+}
+
+export interface CommentaryCapacityAssessment {
+  readonly simulatorIntervalMs: number;
+  readonly batchSize: number;
+  readonly dailyDeliveries: number;
+  readonly dailyBatches: number;
+  readonly dailyBatchesWithRetries: number;
+  readonly estimatedTokensPerBatch: number;
+  readonly estimatedDailyTokens: number;
+  readonly backgroundRpdCap: number;
+  readonly backgroundTpdCap: number;
+  readonly requestCoveragePct: number;
+  readonly tokenCoveragePct: number;
+  readonly supportsContinuousCoverage: boolean;
+}
+
+/**
+ * Computes whether the configured provider quota can sustain uninterrupted 24/7 AI commentary
+ * using the same token estimator as `createCommentaryService` (plus 10% retry overhead).
+ * Never hides quota shortfalls or treats deterministic text as AI commentary coverage.
+ */
+export function assessCommentaryCapacity(params: {
+  simulatorIntervalMs: number;
+  batchSize: number;
+  maxRequestsPerDay: number;
+  maxTokensPerDay: number;
+  interactiveReservedRpd: number;
+  interactiveReservedTpd: number;
+  retryOverheadFactor?: number;
+}): CommentaryCapacityAssessment {
+  const retryFactor = params.retryOverheadFactor ?? 1.1;
+  const dailyDeliveries = Math.round(86_400_000 / Math.max(100, params.simulatorIntervalMs));
+  const dailyBatches = Math.ceil(dailyDeliveries / Math.max(1, params.batchSize));
+  const dailyBatchesWithRetries = Math.ceil(dailyBatches * retryFactor);
+  const estimatedTokensPerBatch = 280 + Math.max(1, params.batchSize) * 160;
+  const estimatedDailyTokens = dailyBatchesWithRetries * estimatedTokensPerBatch;
+  const backgroundRpdCap = Math.max(0, params.maxRequestsPerDay - params.interactiveReservedRpd);
+  const backgroundTpdCap = Math.max(0, params.maxTokensPerDay - params.interactiveReservedTpd);
+  const requestCoveragePct = Number(
+    Math.min(100, (backgroundRpdCap / Math.max(1, dailyBatchesWithRetries)) * 100).toFixed(1),
+  );
+  const tokenCoveragePct = Number(
+    Math.min(100, (backgroundTpdCap / Math.max(1, estimatedDailyTokens)) * 100).toFixed(1),
+  );
+
+  return {
+    simulatorIntervalMs: params.simulatorIntervalMs,
+    batchSize: params.batchSize,
+    dailyDeliveries,
+    dailyBatches,
+    dailyBatchesWithRetries,
+    estimatedTokensPerBatch,
+    estimatedDailyTokens,
+    backgroundRpdCap,
+    backgroundTpdCap,
+    requestCoveragePct,
+    tokenCoveragePct,
+    supportsContinuousCoverage:
+      backgroundRpdCap >= dailyBatchesWithRetries && backgroundTpdCap >= estimatedDailyTokens,
+  };
 }
 
 export interface AiBudgetAcquireResult {
@@ -80,7 +164,7 @@ const MAX_COOLDOWN_MS = 15 * 60_000;
  * - In-memory state resets on process restart (no schema changes required); distributed quota
  *   enforcement moves to Redis in Phase 12 (G1).
  */
-export class AiBudgetManager {
+export class AiBudgetManager implements AiQuotaController {
   private activeConcurrent = 0;
   private cooldownUntilMs = 0;
   private readonly minuteRequests: number[] = [];
@@ -253,8 +337,33 @@ export class AiBudgetManager {
             dayTokenEntry.tokens = rounded;
           }
         },
+        settle: async (input: AiReservationSettleInput) => {
+          if (released) return;
+          released = true;
+          this.activeConcurrent = Math.max(0, this.activeConcurrent - 1);
+          if (
+            typeof input.actualTokens === 'number' &&
+            Number.isFinite(input.actualTokens) &&
+            input.actualTokens >= 0
+          ) {
+            const rounded = Math.round(input.actualTokens);
+            tokenEntry.tokens = rounded;
+            dayTokenEntry.tokens = rounded;
+          }
+        },
       },
     };
+  }
+
+  async tryAcquireAsync(
+    feature: AiFeature,
+    estimatedTokens: number,
+  ): Promise<AiBudgetAcquireResult | AiBudgetDeniedResult> {
+    return this.tryAcquire(feature, estimatedTokens);
+  }
+
+  async snapshotAsync(): Promise<AiBudgetSnapshot> {
+    return this.snapshot();
   }
 
   /** Records an upstream HTTP 429 cooldown, clamping Retry-After safely. */
@@ -268,8 +377,8 @@ export class AiBudgetManager {
   }
 
   /**
-   * Optional startup awareness hook: seeds historical dayRequest timestamps from recent
-   * `ai_commentary` rows so restarting the backend does not silently reset daily commentary spend.
+   * Optional startup awareness hook retained strictly for unit-test compatibility.
+   * Production servers use `DurableAiBudgetManager` backed by PostgreSQL `ai_usage_events`.
    */
   seedRecentDailyUsage(timestamps: readonly Date[]): void {
     const dayCutoff = this.now() - DAY_MS;

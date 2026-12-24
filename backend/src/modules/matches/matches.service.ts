@@ -425,38 +425,46 @@ export function createMatchesService(
             ORDER BY i.innings_number ASC
           `;
 
-          const deliveries = await tx.$queryRaw<ScorecardDeliverySqlRow[]>`
-            SELECT
-              b.innings_id,
-              b.over_number,
-              b.is_legal,
-              b.batter_id,
-              bat.name AS batter_name,
-              bat.batting_order AS batter_order,
-              b.non_striker_id,
-              ns.name AS non_striker_name,
-              ns.batting_order AS non_striker_order,
-              b.bowler_id,
-              bowl.name AS bowler_name,
-              b.batting_runs,
-              b.extra_type,
-              b.wide_runs,
-              b.no_ball_runs,
-              b.is_wicket,
-              b.wicket_type,
-              b.dismissed_player_id,
-              dp.name AS dismissed_player_name,
-              b.score_runs_after,
-              b.score_wickets_after,
-              b.legal_balls_after
-            FROM ball_deliveries b
-            JOIN players bat ON bat.id = b.batter_id
-            JOIN players ns ON ns.id = b.non_striker_id
-            JOIN players bowl ON bowl.id = b.bowler_id
-            LEFT JOIN players dp ON dp.id = b.dismissed_player_id
-            WHERE b.match_cycle_id = ${match.cycle_id}::uuid
-            ORDER BY b.seq ASC
-          `;
+          const inningsIds = inningsRows.map((i) => i.id);
+          // Filter by innings_id (at most 2 rows per cycle) so PostgreSQL uses the existing
+          // composite index on ball_deliveries(innings_id, ...) instead of scanning every
+          // historical match cycle on ball_deliveries when the table grows large.
+          const deliveries =
+            inningsIds.length === 0
+              ? []
+              : await tx.$queryRaw<ScorecardDeliverySqlRow[]>`
+                  SELECT
+                    b.innings_id,
+                    b.over_number,
+                    b.is_legal,
+                    b.batter_id,
+                    bat.name AS batter_name,
+                    bat.batting_order AS batter_order,
+                    b.non_striker_id,
+                    ns.name AS non_striker_name,
+                    ns.batting_order AS non_striker_order,
+                    b.bowler_id,
+                    bowl.name AS bowler_name,
+                    b.batting_runs,
+                    b.extra_type,
+                    b.wide_runs,
+                    b.no_ball_runs,
+                    b.is_wicket,
+                    b.wicket_type,
+                    b.dismissed_player_id,
+                    dp.name AS dismissed_player_name,
+                    b.score_runs_after,
+                    b.score_wickets_after,
+                    b.legal_balls_after
+                  FROM ball_deliveries b
+                  JOIN players bat ON bat.id = b.batter_id
+                  JOIN players ns ON ns.id = b.non_striker_id
+                  JOIN players bowl ON bowl.id = b.bowler_id
+                  LEFT JOIN players dp ON dp.id = b.dismissed_player_id
+                  WHERE b.innings_id = ANY(${inningsIds}::uuid[])
+                    AND b.match_cycle_id = ${match.cycle_id}::uuid
+                  ORDER BY b.seq ASC
+                `;
 
           const deliveriesByInnings = new Map<string, ScorecardDeliverySqlRow[]>();
           for (const d of deliveries) {

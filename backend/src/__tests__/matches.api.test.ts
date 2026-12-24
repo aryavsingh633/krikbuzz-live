@@ -6,6 +6,7 @@ import { createApp } from '../app.js';
 import { createDatabase, type DatabaseHandle } from '../db/prisma.js';
 import { createAuthRateLimiter, type AuthRateLimiter } from '../middleware/auth-rate-limit.js';
 import { hashPassword } from '../modules/auth/password.js';
+import { createChatRateLimiter } from '../modules/chat/index.js';
 import { ensureMatchInitialized } from '../modules/simulator/index.js';
 import { getTestDatabaseUrl } from './test-db.js';
 
@@ -218,5 +219,70 @@ describe('matches & admin simulate APIs (krikbuzz_test)', () => {
       headers: { Authorization: `Bearer ${adminToken}` },
     });
     expect(res.status).toBe(403);
+  });
+
+  it('enforces bounded per-admin rate limit (429 + Retry-After) on POST /api/matches/:id/simulate', async () => {
+    const limitedMatchId = `api-limit-${runId}`;
+    await ensureMatchInitialized(db.prisma, limitedMatchId, { title: 'Simulate Limit Test', maxOvers: 2 });
+    const limitedAdminEmail = `match-admin-lim-${runId}@example.com`;
+    const limitedHash = await hashPassword('AdminPassword123', TEST_ENV.bcryptRounds);
+    await db.prisma.user.create({
+      data: { email: limitedAdminEmail, passwordHash: limitedHash, name: 'Limit Admin', role: 'ADMIN' },
+    });
+    const limitedLimiter = createChatRateLimiter({
+      maxRequests: 2,
+      windowMs: 60_000,
+      keyStrategy: 'user',
+      code: 'SIMULATE_RATE_LIMITED',
+      message: 'Too many manual simulation requests.',
+    });
+    const limitedServer = createServer(
+      createApp({ prisma: db.prisma, env: TEST_ENV, rateLimiter, simulateRateLimiter: limitedLimiter }),
+    );
+    await new Promise<void>((resolve) => limitedServer.listen(0, '127.0.0.1', resolve));
+    const limitedUrl = `http://127.0.0.1:${(limitedServer.address() as AddressInfo).port}`;
+
+    try {
+      const loginRes = await fetch(`${limitedUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: limitedAdminEmail, password: 'AdminPassword123' }),
+      });
+      const token = ((await loginRes.json()) as { token: string }).token;
+
+      const s1 = await fetch(`${limitedUrl}/api/matches/${limitedMatchId}/simulate`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const s2 = await fetch(`${limitedUrl}/api/matches/${limitedMatchId}/simulate`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const s3 = await fetch(`${limitedUrl}/api/matches/${limitedMatchId}/simulate`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(s1.status).toBe(200);
+      expect(s2.status).toBe(200);
+      expect(s3.status).toBe(429);
+      expect(Number(s3.headers.get('retry-after'))).toBeGreaterThanOrEqual(1);
+      const errBody = (await s3.json()) as { code: string };
+      expect(errBody.code).toBe('SIMULATE_RATE_LIMITED');
+    } finally {
+      limitedLimiter.close();
+      await new Promise<void>((resolve) => limitedServer.close(() => resolve()));
+      await db.prisma.ballDelivery.deleteMany({ where: { matchId: limitedMatchId } });
+      const cycles = await db.prisma.matchCycle.findMany({ where: { matchId: limitedMatchId }, select: { id: true } });
+      const cycleIds = cycles.map((c) => c.id);
+      if (cycleIds.length > 0) {
+        await db.prisma.overResult.deleteMany({ where: { matchCycleId: { in: cycleIds } } });
+        await db.prisma.match.update({ where: { id: limitedMatchId }, data: { currentCycleId: null } });
+        await db.prisma.innings.deleteMany({ where: { matchCycleId: { in: cycleIds } } });
+        await db.prisma.matchCycle.deleteMany({ where: { id: { in: cycleIds } } });
+      }
+      await db.prisma.simulatorLease.deleteMany({ where: { matchId: limitedMatchId } });
+      await db.prisma.match.deleteMany({ where: { id: limitedMatchId } });
+      await db.prisma.user.deleteMany({ where: { email: limitedAdminEmail } });
+    }
   });
 });

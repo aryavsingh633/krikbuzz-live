@@ -3,9 +3,10 @@ import { assertAllowedKeys, isPlainObject } from '../../utils/validators.js';
 import {
   AiProviderError,
   parseModelJsonObject,
-  type AiBudgetManager,
   type AiClient,
   type AiProviderName,
+  type AiQuotaController,
+  type AiReservationSettleInput,
 } from '../ai/index.js';
 import type { ChatModerationDecision, ModerationCategory } from './chat.types.js';
 
@@ -64,8 +65,8 @@ export interface CreateChatModeratorOptions {
   provider?: AiProviderName;
   /** Global rolling-window request cap per 60s across all users (single-instance). */
   maxRequestsPerMinute?: number;
-  /** Optional shared cross-feature budget manager (moderation + commentary + Ask). */
-  budget?: AiBudgetManager;
+  /** Optional shared cross-feature budget controller (moderation + commentary + Ask). */
+  budget?: AiQuotaController;
   now?: () => number;
 }
 
@@ -154,9 +155,19 @@ export function createChatModerator(options: CreateChatModeratorOptions): ChatMo
 
       globalTimestamps.push(currentTime);
       activeCalls += 1;
-      const budgetAcquire = options.budget
-        ? options.budget.tryAcquire('moderation', 450)
-        : null;
+      let budgetAcquire: Awaited<ReturnType<AiQuotaController['tryAcquireAsync']>> | null;
+      try {
+        budgetAcquire = options.budget
+          ? await options.budget.tryAcquireAsync('moderation', 450, options.model)
+          : null;
+      } catch {
+        activeCalls = Math.max(0, activeCalls - 1);
+        throw new AppError(
+          503,
+          'Chat moderation is temporarily unavailable. Your message was not posted.',
+          'MODERATION_UNAVAILABLE',
+        );
+      }
       if (budgetAcquire && !budgetAcquire.allowed) {
         activeCalls = Math.max(0, activeCalls - 1);
         console.warn(
@@ -169,7 +180,7 @@ export function createChatModerator(options: CreateChatModeratorOptions): ChatMo
         );
       }
 
-      let usedTokens: number | undefined;
+      let settlement: AiReservationSettleInput = { outcome: 'UNKNOWN' };
       try {
         // JSON-stringify user text so embedded tags like "</fan_message>" cannot break framing.
         const framedInput = `<fan_message>${JSON.stringify(text)}</fan_message>`;
@@ -186,12 +197,24 @@ export function createChatModerator(options: CreateChatModeratorOptions): ChatMo
           timeoutMs: options.timeoutMs,
           responseFormat: MODERATION_JSON_SCHEMA,
         });
-        usedTokens = result.totalTokens;
+        settlement = {
+          outcome: 'SUCCEEDED',
+          actualTokens: result.totalTokens,
+          statusCode: 200,
+        };
 
         return parseModerationDecision(result.content);
       } catch (err) {
-        if (err instanceof AiProviderError && err.code === 'AI_RATE_LIMITED') {
-          options.budget?.recordProviderRateLimit(err.retryAfterMs);
+        if (err instanceof AiProviderError) {
+          const isUnknown = err.code === 'AI_TIMEOUT' || err.code === 'AI_NETWORK_ERROR';
+          settlement = {
+            outcome: isUnknown ? 'UNKNOWN' : 'FAILED',
+            statusCode: err.statusCode,
+            retryAfterMs: err.retryAfterMs,
+          };
+          if (err.code === 'AI_RATE_LIMITED') {
+            options.budget?.recordProviderRateLimit(err.retryAfterMs);
+          }
         }
         if (err instanceof AppError) {
           throw err;
@@ -214,7 +237,11 @@ export function createChatModerator(options: CreateChatModeratorOptions): ChatMo
         );
       } finally {
         if (budgetAcquire?.allowed) {
-          budgetAcquire.reservation.release(usedTokens);
+          if (budgetAcquire.reservation.settle) {
+            await budgetAcquire.reservation.settle(settlement);
+          } else {
+            budgetAcquire.reservation.release(settlement.actualTokens);
+          }
         }
         activeCalls = Math.max(0, activeCalls - 1);
       }

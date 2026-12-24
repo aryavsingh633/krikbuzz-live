@@ -2,8 +2,9 @@ import { assertAllowedKeys, isPlainObject } from '../../utils/validators.js';
 import {
   AiProviderError,
   parseModelJsonObject,
-  type AiBudgetManager,
   type AiClient,
+  type AiQuotaController,
+  type AiReservationSettleInput,
 } from '../ai/index.js';
 import type { AskClassifiedIntent, AskIntent } from './ask.types.js';
 
@@ -95,11 +96,13 @@ export function createAskIntentClassifier(options: {
   client: AiClient;
   model: string;
   timeoutMs: number;
-  budget?: AiBudgetManager;
+  budget?: AiQuotaController;
 }): AskIntentClassifier {
   return {
     async classify(question: string): Promise<AskClassifiedIntent> {
-      const reservation = options.budget ? options.budget.tryAcquire('ask', 380) : null;
+      const reservation = options.budget
+        ? await options.budget.tryAcquireAsync('ask', 380, options.model)
+        : null;
       if (reservation && !reservation.allowed) {
         throw new AiProviderError('AI_RATE_LIMITED', 'Shared AI budget exhausted', {
           provider: options.client.provider,
@@ -108,7 +111,7 @@ export function createAskIntentClassifier(options: {
         });
       }
 
-      let usedTokens: number | undefined;
+      let settlement: AiReservationSettleInput = { outcome: 'UNKNOWN' };
       try {
         const result = await options.client.completeChat({
           model: options.model,
@@ -121,16 +124,32 @@ export function createAskIntentClassifier(options: {
           timeoutMs: options.timeoutMs,
           responseFormat: INTENT_JSON_SCHEMA,
         });
-        usedTokens = result.totalTokens;
+        settlement = {
+          outcome: 'SUCCEEDED',
+          actualTokens: result.totalTokens,
+          statusCode: 200,
+        };
         return parseClassifiedIntent(result.content);
       } catch (err) {
-        if (err instanceof AiProviderError && err.code === 'AI_RATE_LIMITED') {
-          options.budget?.recordProviderRateLimit(err.retryAfterMs);
+        if (err instanceof AiProviderError) {
+          const isUnknown = err.code === 'AI_TIMEOUT' || err.code === 'AI_NETWORK_ERROR';
+          settlement = {
+            outcome: isUnknown ? 'UNKNOWN' : 'FAILED',
+            statusCode: err.statusCode,
+            retryAfterMs: err.retryAfterMs,
+          };
+          if (err.code === 'AI_RATE_LIMITED') {
+            options.budget?.recordProviderRateLimit(err.retryAfterMs);
+          }
         }
         throw err;
       } finally {
         if (reservation?.allowed) {
-          reservation.reservation.release(usedTokens);
+          if (reservation.reservation.settle) {
+            await reservation.reservation.settle(settlement);
+          } else {
+            reservation.reservation.release(settlement.actualTokens);
+          }
         }
       }
     },

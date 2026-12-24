@@ -24,6 +24,7 @@ export function createAiClient(
 }
 
 export * from './ai-budget.js';
+export * from './ai-usage-ledger.js';
 export * from './ai.config.js';
 export * from './ai.errors.js';
 export * from './ai-client.js';
