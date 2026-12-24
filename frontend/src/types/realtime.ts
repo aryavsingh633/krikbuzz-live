@@ -189,10 +189,87 @@ export interface CommentaryStreamEvent {
   createdAt?: string;
 }
 
+export interface InningsSummaryHighlight {
+  factId: string;
+  category: string;
+  title: string;
+  description: string;
+  factLine: string;
+}
+
+export interface InningsSummarySnapshot {
+  matchId: string;
+  cycleNumber: number;
+  inningsNumber: 1 | 2;
+  battingTeam: { code: string; name: string };
+  bowlingTeam: { code: string; name: string };
+  totalRuns: number;
+  wickets: number;
+  legalBalls: number;
+  maxOvers: number;
+  overs: string;
+  runRate: number | null;
+  targetRuns: number | null;
+  chaseOutcome: 'WON_BY_WICKETS' | 'WON_BY_RUNS' | 'TIED' | null;
+  marginText: string | null;
+  completionReason: string;
+  terminalSeq: number;
+}
+
+export interface InningsSummaryDto {
+  id: string;
+  matchId: string;
+  matchCycleId: string;
+  cycleNumber: number;
+  inningsId: string;
+  inningsNumber: 1 | 2;
+  terminalSeq: number;
+  highlights: InningsSummaryHighlight[];
+  snapshot: InningsSummarySnapshot;
+  provider: string;
+  model: string;
+  generatedAt: string;
+}
+
+export type InningsSummaryEntryStatus =
+  | 'PENDING'
+  | 'PROCESSING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'UNAVAILABLE';
+
+export interface InningsSummaryApiEntry {
+  inningsNumber: 1 | 2;
+  inningsId: string;
+  inningsStatus: 'LIVE' | 'COMPLETED';
+  status: InningsSummaryEntryStatus;
+  errorCode: string | null;
+  attempts: number;
+  maxAttempts: number;
+  summary: InningsSummaryDto | null;
+}
+
+export interface InningsSummaryApiResponse {
+  matchId: string;
+  cycleNumber: number;
+  cycleStatus: 'LIVE' | 'COMPLETED';
+  summaries: InningsSummaryApiEntry[];
+}
+
+export interface InningsSummaryStreamEvent {
+  type: 'innings.summary';
+  matchId: string;
+  cycleNumber: number;
+  inningsNumber: 1 | 2;
+  terminalSeq: number;
+  summary: InningsSummaryDto;
+}
+
 export type ServerStreamEvent =
   | BallEvent
   | ConnectedEvent
   | WsErrorEvent
   | LeaderboardUpdatedEvent
   | ChatStreamEvent
-  | CommentaryStreamEvent;
+  | CommentaryStreamEvent
+  | InningsSummaryStreamEvent;

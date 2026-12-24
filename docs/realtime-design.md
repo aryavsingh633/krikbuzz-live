@@ -35,6 +35,7 @@
 | `connected` | `{ type: "connected", matchId, latestSeq, replayFrom }` | Sent first so client knows sync anchor |
 | `ball` | `{ type: "ball", seq, matchId, cycleNumber, innings, over, ballInOver, isLegal, battingRuns, extraType, extraRuns, totalRuns, isWicket, wicketType, batter, nonStriker, bowler, eventCode, description, score, matchStatus?, resultSummary?, createdAt }` | **Required contract:** `type === "ball"` + strictly increasing integer `seq` |
 | `commentary` | `{ type: "commentary", matchId, seq, text, model, createdAt }` | Sent asynchronously when AI job finishes |
+| `innings.summary` | `{ type: "innings.summary", matchId, cycleNumber, inningsNumber, terminalSeq, summary }` | *(G2)* Non-ball event broadcast post-commit across Redis Pub/Sub & WS; never allocates ball `seq` or advances replay cursor; bounded 200-ID FIFO dedupe per room |
 | `chat` | `{ type: "chat", matchId, id, user: { id, name }, text, createdAt }` | Sent only after moderation approval + DB commit |
 | `leaderboard.updated` | `{ type: "leaderboard.updated", matchId, cycleNumber, innings, over, status: "COMPLETED", settledThroughSeq }` | Phase 6 non-ball invalidation pushed post-commit; never allocates ball `seq` or touches `lastAppliedSeq` |
 | `prediction_state` | `{ type: "prediction_state", matchId, cycleNumber, innings, over, status: "locked"\|"settled"\|"voided", actualRuns?, actualBucket? }` | Broadcast when over's first ball locks predictions or over settles |

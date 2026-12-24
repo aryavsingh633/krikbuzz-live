@@ -15,6 +15,10 @@ import {
   createCommentaryService,
   type CommentaryJobPayload,
 } from '../src/modules/commentary/index.js';
+import {
+  AiInningsSummaryWorker,
+  createInningsSummaryService,
+} from '../src/modules/innings-summary/index.js';
 import { createRedisManager, RedisEventTransport } from '../src/modules/redis/index.js';
 import { SimulatorScheduler, SimulatorService } from '../src/modules/simulator/index.js';
 import {
@@ -30,6 +34,8 @@ const redisPrefix = process.env.G1_REDIS_PREFIX!;
 const redisUrl = process.env.G1_REDIS_URL ?? 'redis://127.0.0.1:6379';
 const label = process.env.G1_LABEL ?? 'A';
 const enableCommentary = process.env.G1_COMMENTARY === 'true';
+const enableSummary = process.env.G2_SUMMARY === 'true';
+const summaryDelayMs = Number(process.env.G2_SUMMARY_DELAY_MS ?? '1500');
 const simIntervalMs = Number(process.env.G1_SIM_INTERVAL_MS ?? '2000');
 const leaseDurationMs = Number(process.env.G1_LEASE_MS ?? '4000');
 const leaseRenewMs = Number(process.env.G1_LEASE_RENEW_MS ?? '1200');
@@ -68,22 +74,54 @@ async function main() {
 
   const da = createPrismaWsDataAccess(db.prisma);
   const hub = new WebSocketHub(da, wsConfig, transport);
-  const sim = new SimulatorService(db.prisma, matchId, {
-    enabled: enableCommentary,
-    maxAttempts: 3,
-    maxPendingBacklog: 200,
-  });
+  const sim = new SimulatorService(
+    db.prisma,
+    matchId,
+    { enabled: enableCommentary, maxAttempts: 3, maxPendingBacklog: 200 },
+    { enabled: enableSummary, maxAttempts: 3 },
+  );
   await sim.recover();
 
+  const aiCounts = { commentary: 0, summary: 0, moderation: 0, ask: 0 };
   const mockFetch: typeof fetch = async (_url, init) => {
-    await new Promise((r) => setTimeout(r, 600));
     const body = JSON.parse(String(init?.body ?? '{}')) as {
       messages?: Array<{ content?: string }>;
       response_format?: { json_schema?: { name?: string } };
     };
     const schemaName = body.response_format?.json_schema?.name ?? '';
     const userText = body.messages?.[1]?.content ?? '';
+    if (schemaName === 'innings_summary_highlights') {
+      aiCounts.summary += 1;
+      await new Promise((r) => setTimeout(r, summaryDelayMs));
+      const rawJson = userText.replace(/^<facts>/, '').replace(/<\/facts>$/, '');
+      const parsed = JSON.parse(rawJson) as {
+        allowlistedFacts: Array<{ factId: string; category: string; factLine: string }>;
+      };
+      const picked: Array<{ factId: string; category: string; factLine: string }> = [];
+      const seenCats = new Set<string>();
+      for (const f of parsed.allowlistedFacts) {
+        if (seenCats.has(f.category)) continue;
+        picked.push(f);
+        seenCats.add(f.category);
+        if (picked.length === 3) break;
+      }
+      const highlights = picked.map((f) => ({
+        factId: f.factId,
+        title: `Highlight ${f.factId.replace(/_/g, ' ').toLowerCase()}`,
+        description: f.factLine,
+      }));
+      return new Response(
+        JSON.stringify({
+          model: 'mock/g2-summary',
+          usage: { total_tokens: 680 },
+          choices: [{ message: { content: JSON.stringify({ highlights }) } }],
+        }),
+        { status: 200 },
+      );
+    }
+    await new Promise((r) => setTimeout(r, 600));
     if (schemaName === 'chat_moderation_decision') {
+      aiCounts.moderation += 1;
       return new Response(
         JSON.stringify({
           model: 'mock/g1-proc',
@@ -94,6 +132,7 @@ async function main() {
       );
     }
     if (schemaName === 'ask_match_intent') {
+      aiCounts.ask += 1;
       return new Response(
         JSON.stringify({
           model: 'mock/g1-proc',
@@ -103,6 +142,7 @@ async function main() {
         { status: 200 },
       );
     }
+    aiCounts.commentary += 1;
     const jsonMatch = /<deliveries>([\s\S]*)<\/deliveries>/.exec(userText);
     const list = jsonMatch ? (JSON.parse(jsonMatch[1]!) as Array<Partial<CommentaryJobPayload> & { scoreAfter?: string }>) : [];
     const commentaries = list.map((d) => ({
@@ -146,6 +186,24 @@ async function main() {
     createCommentaryService({ client, model: 'openai/gpt-oss-20b', timeoutMs: 10_000, budget }),
     { enabled: enableCommentary, hasCredentialsAndModel: true, batchSize: 5, batchWaitMs: 2_500, maxConcurrent: 1, leaseMs: 30_000 },
     (ev) => hub.publishCommentary(ev),
+  );
+  const summaryWorker = new AiInningsSummaryWorker(
+    db.prisma,
+    createInningsSummaryService({ client, model: 'openai/gpt-oss-20b', timeoutMs: 10_000, budget }),
+    { enabled: enableSummary, hasCredentialsAndModel: true, pollIntervalMs: 400, leaseMs: 30_000, matchId },
+    (ev) => {
+      emit({
+        event: 'SUMMARY_COMMITTED',
+        label,
+        pid: process.pid,
+        cycleNumber: ev.cycleNumber,
+        inningsNumber: ev.inningsNumber,
+        terminalSeq: ev.terminalSeq,
+        summaryId: ev.summary.id,
+        ts: Date.now(),
+      });
+      hub.publishInningsSummary(ev);
+    },
   );
 
   const app = createApp({
@@ -198,17 +256,37 @@ async function main() {
   const port = (server.address() as AddressInfo).port;
 
   sim.onDeliveryCommitted((ev) => {
-    emit({ event: 'BALL_COMMITTED', label, pid: process.pid, seq: ev.seq, ts: Date.now() });
+    emit({
+      event: 'BALL_COMMITTED',
+      label,
+      pid: process.pid,
+      seq: ev.seq,
+      inningsCompleted: ev.inningsCompleted,
+      cycleNumber: ev.cycleNumber,
+      inningsNumber: ev.inningsNumber,
+      ts: Date.now(),
+    });
   });
 
-  const scheduler = new SimulatorScheduler(db.prisma, sim, {
-    matchId,
-    intervalMs: simIntervalMs,
-    leaseDurationMs,
-    leaseRenewIntervalMs: leaseRenewMs,
-  });
-  scheduler.start();
+  const scheduler =
+    process.env.G1_DISABLE_SCHEDULER === 'true'
+      ? null
+      : new SimulatorScheduler(db.prisma, sim, {
+          matchId,
+          intervalMs: simIntervalMs,
+          leaseDurationMs,
+          leaseRenewIntervalMs: leaseRenewMs,
+        });
+  if (process.env.G1_SIM_WAIT_START === 'true' && scheduler) {
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk: string) => {
+      if (chunk.includes('START')) scheduler.start();
+    });
+  } else {
+    scheduler?.start();
+  }
   commWorker.start();
+  summaryWorker.start();
 
   const metricsTimer = setInterval(() => {
     const cpu = process.cpuUsage();
@@ -219,6 +297,7 @@ async function main() {
       rssMb: Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(2)),
       cpuUserMs: Number((cpu.user / 1000).toFixed(1)),
       cpuSysMs: Number((cpu.system / 1000).toFixed(1)),
+      aiCounts,
       transport: hub.getTransportMetrics(),
       ws: hub.getMetrics(),
     });
@@ -240,10 +319,12 @@ async function main() {
       rssMb: Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(2)),
       cpuUserMs: Number((cpu.user / 1000).toFixed(1)),
       cpuSysMs: Number((cpu.system / 1000).toFixed(1)),
+      aiCounts,
       transport: hub.getTransportMetrics(),
       ws: hub.getMetrics(),
     });
-    await scheduler.stop();
+    if (scheduler) await scheduler.stop();
+    await summaryWorker.stop();
     await commWorker.stop();
     await wsServer.close();
     await redis.close();

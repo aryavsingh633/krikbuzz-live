@@ -114,9 +114,9 @@
 
 ### Phase 12 — Good-to-Have Features (G1 & G2)
 - **Objective:** Add Redis pub/sub multi-instance WS scaling (G1) and 3-highlight grounded AI innings summaries (G2).
-- **Milestones:** `RedisPubSubPublisher` + Redis service in Compose + 2 backend replicas test; `innings_summaries` table + AI job + `GET /api/matches/:id/summary` + UI card.
-- **Acceptance Criteria:** Clients on replica A receive balls/chat committed on replica B; summaries contain 3 numerically verified highlights.
-- **Verification:** Dual-instance WS test + summary grounding tests.
+- **Status:**
+  - **G1 (Phase 12.1 — Completed, committed `b4fe192`):** Redis Pub/Sub cross-instance transport, `noeviction` + fail-closed Lua rate limits, SHA-256 PII masking, independent-process 50-client benchmark, Redis outage/recovery, and `SIGTERM` leader failover verified.
+  - **G2 (Phase 12.2 — Implemented, pending commit):** `innings_summaries` forward-only migration (`20261224140000_add_innings_summaries`), atomic job enqueue, grounded context builder + strict 3-highlight validator, non-starving `AiInningsSummaryWorker` sharing `DurableAiBudgetManager`, `GET /api/matches/:id/innings-summaries`, Redis/WS `innings.summary` event, and accessible `InningsSummaryPanel` UI.
 
 ### Phase 13 — Bonus Features (B1, B2, B3)
 - **Objective:** Add Wicket Web Push, Offline Scorecard PWA, and Voice Ask the Match.

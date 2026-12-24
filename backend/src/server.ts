@@ -15,6 +15,10 @@ import {
   createCommentaryService,
 } from './modules/commentary/index.js';
 import {
+  AiInningsSummaryWorker,
+  createInningsSummaryService,
+} from './modules/innings-summary/index.js';
+import {
   createDistributedAuthRateLimiter,
   createRedisManager,
   createRedisRateLimiter,
@@ -45,11 +49,19 @@ async function main() {
     `[server] Demo match ready (id=${initResult.matchId}, createdInitialCycle=${initResult.createdInitialCycle})`,
   );
 
-  const demoSimulatorService = new SimulatorService(db.prisma, DEMO_MATCH_ID, {
-    enabled: env.aiCommentaryEnabled,
-    maxAttempts: env.aiCommentaryMaxAttempts,
-    maxPendingBacklog: env.aiCommentaryMaxPendingBacklog,
-  });
+  const demoSimulatorService = new SimulatorService(
+    db.prisma,
+    DEMO_MATCH_ID,
+    {
+      enabled: env.aiCommentaryEnabled,
+      maxAttempts: env.aiCommentaryMaxAttempts,
+      maxPendingBacklog: env.aiCommentaryMaxPendingBacklog,
+    },
+    {
+      enabled: env.aiSummaryEnabled,
+      maxAttempts: env.aiSummaryMaxAttempts,
+    },
+  );
   await demoSimulatorService.recover();
 
   const scheduler = env.simulatorEnabled
@@ -182,6 +194,8 @@ async function main() {
   const commentaryModel =
     env.aiProvider === 'groq' ? env.groqCommentaryModel : env.openRouterCommentaryModel;
   const askModel = env.aiProvider === 'groq' ? env.groqAskModel : env.openRouterAskModel;
+  const summaryModel =
+    env.aiProvider === 'groq' ? env.groqSummaryModel : env.openRouterSummaryModel;
   const backgroundRpm = Math.max(0, env.aiGlobalMaxRequestsPerMinute - env.aiInteractiveReservedRpm);
   const capacity = assessCommentaryCapacity({
     simulatorIntervalMs: env.simulatorIntervalMs,
@@ -192,16 +206,17 @@ async function main() {
     interactiveReservedTpd: env.aiInteractiveReservedTpd,
   });
   console.log(
-    `[ai] provider=${aiConfig.provider} credentials=${aiConfig.apiKey ? 'configured' : 'MISSING'} modModel=${aiConfig.moderationModel || 'MISSING'} commModel=${commentaryModel || 'MISSING'} askModel=${askModel || 'MISSING'} commEnabled=${env.aiCommentaryEnabled} commBatchSize=${env.aiCommentaryBatchSize} commBatchWaitMs=${env.aiCommentaryBatchWaitMs} commMaxConcurrent=${env.aiCommentaryMaxConcurrent} commTimeoutMs=${env.aiCommentaryTimeoutMs} commMaxAttempts=${env.aiCommentaryMaxAttempts} globalRpm=${env.aiGlobalMaxRequestsPerMinute} bgRpmCap=${backgroundRpm} bgRpdCap=${capacity.backgroundRpdCap} bgTpdCap=${capacity.backgroundTpdCap}`,
+    `[ai] provider=${aiConfig.provider} credentials=${aiConfig.apiKey ? 'configured' : 'MISSING'} modModel=${aiConfig.moderationModel || 'MISSING'} commModel=${commentaryModel || 'MISSING'} askModel=${askModel || 'MISSING'} summaryModel=${summaryModel || 'MISSING'} commEnabled=${env.aiCommentaryEnabled} summaryEnabled=${env.aiSummaryEnabled} commBatchSize=${env.aiCommentaryBatchSize} commBatchWaitMs=${env.aiCommentaryBatchWaitMs} commMaxConcurrent=${env.aiCommentaryMaxConcurrent} commTimeoutMs=${env.aiCommentaryTimeoutMs} commMaxAttempts=${env.aiCommentaryMaxAttempts} globalRpm=${env.aiGlobalMaxRequestsPerMinute} bgRpmCap=${backgroundRpm} bgRpdCap=${capacity.backgroundRpdCap} bgTpdCap=${capacity.backgroundTpdCap} estDailySummaries=${capacity.dailyInningsSummaries}`,
   );
   if (env.aiCommentaryEnabled && !capacity.supportsContinuousCoverage) {
     console.warn(
-      `[ai-capacity] WARNING: configured quota covers ~${capacity.requestCoveragePct}% of daily commentary batches (${capacity.backgroundRpdCap}/${capacity.dailyBatchesWithRetries}) and ~${capacity.tokenCoveragePct}% of estimated daily tokens (${capacity.backgroundTpdCap}/${capacity.estimatedDailyTokens}) at ${env.simulatorIntervalMs}ms cadence. Continuous 24/7 AI commentary requires higher provider quota or an approved sampling policy.`,
+      `[ai-capacity] WARNING: configured quota covers ~${capacity.requestCoveragePct}% of daily non-interactive requests (${capacity.backgroundRpdCap}/${capacity.dailyBatchesWithRetries + capacity.dailyInningsSummaries}, incl. ~${capacity.dailyInningsSummaries} innings summaries) and ~${capacity.tokenCoveragePct}% of estimated daily tokens (${capacity.backgroundTpdCap}/${capacity.estimatedDailyTokens + capacity.estimatedDailySummaryTokens}) at ${env.simulatorIntervalMs}ms cadence. Continuous 24/7 AI commentary requires higher provider quota or an approved sampling policy.`,
     );
   }
 
+  const sharedAiClient = createAiClient(aiConfig);
   const commentaryService = createCommentaryService({
-    client: createAiClient(aiConfig),
+    client: sharedAiClient,
     model: commentaryModel,
     timeoutMs: env.aiCommentaryTimeoutMs,
     budget: aiBudget,
@@ -219,6 +234,25 @@ async function main() {
     },
     (event) => {
       wsHub.publishCommentary(event);
+    },
+  );
+  const summaryService = createInningsSummaryService({
+    client: sharedAiClient,
+    model: summaryModel,
+    timeoutMs: env.aiSummaryTimeoutMs,
+    budget: aiBudget,
+  });
+  const summaryWorker = new AiInningsSummaryWorker(
+    db.prisma,
+    summaryService,
+    {
+      enabled: env.aiSummaryEnabled,
+      hasCredentialsAndModel: Boolean(aiConfig.apiKey && summaryModel),
+      pollIntervalMs: env.aiSummaryPollIntervalMs,
+      leaseMs: env.aiSummaryLeaseMs,
+    },
+    (event) => {
+      wsHub.publishInningsSummary(event);
     },
   );
 
@@ -262,6 +296,7 @@ async function main() {
     if (scheduler) {
       await scheduler.stop();
     }
+    await summaryWorker.stop();
     await commentaryWorker.stop();
     await wsServer.close();
     if (redisManager) {
@@ -304,6 +339,7 @@ async function main() {
       console.log('[server] Background simulator disabled via SIMULATOR_ENABLED=false');
     }
     commentaryWorker.start();
+    summaryWorker.start();
     console.log(`[commentary-worker] status=${commentaryWorker.getWorkerState()}`);
   });
 }

@@ -13,6 +13,7 @@ import {
   buildCommentaryContext,
   enqueueCommentaryJobInTx,
 } from '../commentary/index.js';
+import { enqueueInningsSummaryJobInTx } from '../innings-summary/index.js';
 import {
   settlePredictionsForOver,
   voidUnplayedPendingPredictions,
@@ -73,6 +74,11 @@ export interface SimulatorCommentaryOptions {
   maxPendingBacklog: number;
 }
 
+export interface SimulatorSummaryOptions {
+  enabled: boolean;
+  maxAttempts: number;
+}
+
 export class SimulatorService {
   private cachedContext: ActiveMatchContext | null = null;
   private readonly listeners: Set<DeliveryCommittedListener> = new Set();
@@ -82,6 +88,7 @@ export class SimulatorService {
     private readonly prisma: PrismaClient,
     private readonly matchId: string,
     private readonly commentaryOptions?: SimulatorCommentaryOptions,
+    private readonly summaryOptions?: SimulatorSummaryOptions,
   ) {}
 
   onDeliveryCommitted(listener: DeliveryCommittedListener): () => void {
@@ -338,6 +345,24 @@ export class SimulatorService {
                     settledCount: 0,
                     voidedCount: extraVoided,
                   };
+            }
+
+            // 9c. Enqueue exactly one durable AI innings summary job inside this same tx.
+            //     Rolls back atomically if the delivery fails (zero orphan summary jobs).
+            //     Never blocks the next innings or match cycle on AI generation.
+            if (this.summaryOptions?.enabled ?? true) {
+              await enqueueInningsSummaryJobInTx(
+                tx,
+                {
+                  matchId: this.matchId,
+                  matchCycleId: ctx.cycleId,
+                  cycleNumber: ctx.cycleNumber,
+                  inningsId: ctx.inningsId,
+                  inningsNumber: ctx.inningsNumber === 2 ? 2 : 1,
+                  terminalSeq: safeSeq,
+                },
+                { maxAttempts: this.summaryOptions?.maxAttempts ?? 3 },
+              );
             }
           }
 

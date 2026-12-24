@@ -1,6 +1,6 @@
 import type { AiProviderName } from './ai.errors.js';
 
-export type AiFeature = 'moderation' | 'commentary' | 'ask';
+export type AiFeature = 'moderation' | 'commentary' | 'ask' | 'innings_summary';
 
 export interface AiBudgetConfig {
   readonly provider: AiProviderName;
@@ -55,6 +55,8 @@ export interface CommentaryCapacityAssessment {
   readonly dailyBatchesWithRetries: number;
   readonly estimatedTokensPerBatch: number;
   readonly estimatedDailyTokens: number;
+  readonly dailyInningsSummaries: number;
+  readonly estimatedDailySummaryTokens: number;
   readonly backgroundRpdCap: number;
   readonly backgroundTpdCap: number;
   readonly requestCoveragePct: number;
@@ -64,7 +66,8 @@ export interface CommentaryCapacityAssessment {
 
 /**
  * Computes whether the configured provider quota can sustain uninterrupted 24/7 AI commentary
- * using the same token estimator as `createCommentaryService` (plus 10% retry overhead).
+ * AND automatic AI innings summaries (3 highlights per completed innings, ~1 innings per 120
+ * deliveries including extras ~125-135 balls).
  * Never hides quota shortfalls or treats deterministic text as AI commentary coverage.
  */
 export function assessCommentaryCapacity(params: {
@@ -75,20 +78,27 @@ export function assessCommentaryCapacity(params: {
   interactiveReservedRpd: number;
   interactiveReservedTpd: number;
   retryOverheadFactor?: number;
+  maxOvers?: number;
 }): CommentaryCapacityAssessment {
   const retryFactor = params.retryOverheadFactor ?? 1.1;
+  const maxOvers = params.maxOvers ?? 20;
+  const avgDeliveriesPerInnings = Math.max(10, Math.round(maxOvers * 6.2));
   const dailyDeliveries = Math.round(86_400_000 / Math.max(100, params.simulatorIntervalMs));
   const dailyBatches = Math.ceil(dailyDeliveries / Math.max(1, params.batchSize));
   const dailyBatchesWithRetries = Math.ceil(dailyBatches * retryFactor);
   const estimatedTokensPerBatch = 280 + Math.max(1, params.batchSize) * 160;
+  const dailyInningsSummaries = Math.ceil((dailyDeliveries / avgDeliveriesPerInnings) * retryFactor);
+  const estimatedDailySummaryTokens = dailyInningsSummaries * 1_100;
   const estimatedDailyTokens = dailyBatchesWithRetries * estimatedTokensPerBatch;
   const backgroundRpdCap = Math.max(0, params.maxRequestsPerDay - params.interactiveReservedRpd);
   const backgroundTpdCap = Math.max(0, params.maxTokensPerDay - params.interactiveReservedTpd);
+  const totalNonInteractiveReqs = dailyBatchesWithRetries + dailyInningsSummaries;
+  const totalNonInteractiveTokens = estimatedDailyTokens + estimatedDailySummaryTokens;
   const requestCoveragePct = Number(
-    Math.min(100, (backgroundRpdCap / Math.max(1, dailyBatchesWithRetries)) * 100).toFixed(1),
+    Math.min(100, (backgroundRpdCap / Math.max(1, totalNonInteractiveReqs)) * 100).toFixed(1),
   );
   const tokenCoveragePct = Number(
-    Math.min(100, (backgroundTpdCap / Math.max(1, estimatedDailyTokens)) * 100).toFixed(1),
+    Math.min(100, (backgroundTpdCap / Math.max(1, totalNonInteractiveTokens)) * 100).toFixed(1),
   );
 
   return {
@@ -99,12 +109,14 @@ export function assessCommentaryCapacity(params: {
     dailyBatchesWithRetries,
     estimatedTokensPerBatch,
     estimatedDailyTokens,
+    dailyInningsSummaries,
+    estimatedDailySummaryTokens,
     backgroundRpdCap,
     backgroundTpdCap,
     requestCoveragePct,
     tokenCoveragePct,
     supportsContinuousCoverage:
-      backgroundRpdCap >= dailyBatchesWithRetries && backgroundTpdCap >= estimatedDailyTokens,
+      backgroundRpdCap >= totalNonInteractiveReqs && backgroundTpdCap >= totalNonInteractiveTokens,
   };
 }
 
@@ -175,6 +187,7 @@ export class AiBudgetManager implements AiQuotaController {
     moderation: [],
     commentary: [],
     ask: [],
+    innings_summary: [],
   };
 
   constructor(
@@ -198,7 +211,7 @@ export class AiBudgetManager implements AiQuotaController {
     while (this.dayTokens.length > 0 && this.dayTokens[0]!.ts <= dayCutoff) {
       this.dayTokens.shift();
     }
-    for (const feature of ['moderation', 'commentary', 'ask'] as const) {
+    for (const feature of ['moderation', 'commentary', 'ask', 'innings_summary'] as const) {
       const list = this.featureMinuteRequests[feature];
       while (list.length > 0 && list[0]! <= minCutoff) {
         list.shift();
@@ -245,13 +258,20 @@ export class AiBudgetManager implements AiQuotaController {
       };
     }
 
-    const isBackground = feature === 'commentary';
-    const effectiveRpm = isBackground
-      ? Math.max(0, this.config.maxRequestsPerMinute - this.config.interactiveReservedRpm)
-      : this.config.maxRequestsPerMinute;
-    const effectiveRpd = isBackground
-      ? Math.max(0, this.config.maxRequestsPerDay - this.config.interactiveReservedRpd)
-      : this.config.maxRequestsPerDay;
+    // Strict 3-tier priority: interactive (moderation, ask) > innings_summary > commentary.
+    // - Commentary yields 100% of interactiveReserved* so it cannot starve summaries or users.
+    // - Innings summaries yield half of interactiveReserved* so bursty summaries still leave
+    //   strict capacity protected for interactive moderation & Ask requests.
+    const reserveMultiplier =
+      feature === 'commentary' ? 1 : feature === 'innings_summary' ? 0.5 : 0;
+    const effectiveRpm = Math.max(
+      0,
+      this.config.maxRequestsPerMinute - Math.ceil(this.config.interactiveReservedRpm * reserveMultiplier),
+    );
+    const effectiveRpd = Math.max(
+      0,
+      this.config.maxRequestsPerDay - Math.ceil(this.config.interactiveReservedRpd * reserveMultiplier),
+    );
 
     if (this.minuteRequests.length >= effectiveRpm) {
       const oldest = this.minuteRequests[0] ?? currentTime;
@@ -297,7 +317,7 @@ export class AiBudgetManager implements AiQuotaController {
 
     const maxTpd = this.config.maxTokensPerDay;
     if (maxTpd !== undefined && safeEstimate > 0) {
-      const reservedTpd = isBackground ? (this.config.interactiveReservedTpd ?? 0) : 0;
+      const reservedTpd = Math.ceil((this.config.interactiveReservedTpd ?? 0) * reserveMultiplier);
       const effectiveTpd = Math.max(0, maxTpd - reservedTpd);
       if (this.currentTokensLastDay() + safeEstimate > effectiveTpd) {
         const oldestDayTokenTs = this.dayTokens[0]?.ts ?? currentTime;

@@ -308,4 +308,4 @@
 | `GET` | `/api/matches/:id/chat?limit=50` | Public | Load recent approved chat messages on initial page open |
 | `GET` | `/api/matches/:id/predictions/me` | Bearer | Show the signed-in fan's pending & settled predictions for the current cycle |
 | `GET` | `/api/health/ready` | Public | Readiness check verifying PostgreSQL connectivity (for Docker/ops) |
-| `GET` | `/api/matches/:id/summary` | Public | *(Phase 12 — G2)* Latest completed innings's 3 grounded AI highlights |
+| `GET` | `/api/matches/:id/innings-summaries[?cycle=N]` | Public | *(Phase 12.2 — G2)* Read-only persisted AI innings summaries (3 validated highlights + grounded stats snapshot) and job status (`PENDING \| PROCESSING \| COMPLETED \| FAILED \| UNAVAILABLE`) for the active cycle or explicit historical cycle `N`. Rejects invalid `cycle` with `400`, missing match/cycle with `404`. Never exposes prompts, credentials, or raw provider responses. |

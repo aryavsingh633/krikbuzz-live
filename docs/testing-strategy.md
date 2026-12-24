@@ -142,6 +142,15 @@ Latency is measured from post-commit `onDeliveryCommitted` timestamp to parsed `
   - **Live Redis outage & recovery (`docker stop/start krikbuzz-redis`):** outage duration `7,934 ms`; simulator kept committing (`4` balls committed during outage); `/api/health/ready` returned **`503 {"status":"degraded","db":"ok","redis":"unavailable"}`** on both A and B; distributed chat rate limiter failed closed with **`503`**. After restart, both processes recovered to `200 ready` in **`595 ms`**; post-recovery chat sent on A arrived on a fresh B client (`1/1`) and existing B clients; post-recovery ball duplicates = **`0`**.
   - **Actual leader process failover (`SIGTERM` leader A at `seq=66`):** survivor B acquired the PostgreSQL lease and committed `takeoverSeq=67` in **`854 ms`** (graceful lease release well within the 4s lease TTL; *distinct from normal-operation cadence*). Reconnected client on B caught up `[67, 68]` with `0` gaps and `0` duplicates. Across both processes: `globalTotalCommitted=68`, `globalUniqueSeqs=68`, `globalDuplicateSeqs=0`, `globalSequenceGaps=0`.
 
+### 4.6 G2 AI Innings Summary Verification
+- **Multi-cycle integration test (`innings-summary.integration.test.ts`, 3 completed 2-over cycles):** **`6/6`** canonical `InningsSummary` rows created atomically (`3` cycles × `2` innings), **`3/3`** validated highlights per summary, `0` duplicates, unfinished cycle `#4` had `null` summary, historical cycles `#1..#3` returned exact summaries on both instances, quota exhaustion deferred with `attempts=0` (`status: UNAVAILABLE`), commentary backlog did not starve summaries, and stale fencing epoch writes were rejected.
+- **Two-independent-process 50-client live benchmark (`bench-g2-multiprocess.ts`, 25 on A + 25 on B, ALL clients connected BEFORE ball #1, 4-over mini-T20, `1,500 ms` delayed mocked summary AI):**
+  - **Processes:** **A** (`PID 915206`, port `41261`, RSS `192.10 MB`, CPU `8.05s user / 0.75s sys`, `commentary=26`) and **B** (`PID 915135`, port `43395`, RSS `207.40 MB`, CPU `9.54s user / 0.84s sys`, `commentary=4`, `summary=2`).
+  - **Pure live balls (0 replayed):** **`3,000 / 3,000`**, `0` missing, `0` dupes, `0` OOO, `0` over `1,000 ms`; latency `min=5 ms`, `mean=10.69 ms`, `p50=10 ms`, `p95=17 ms`, `p99=31 ms`, **`max=36 ms`** (`A: mean=12.08 ms / max=36 ms`, `B: mean=9.29 ms / max=32 ms`).
+  - **Simulator cadence:** `samples=62`, `min=1,941 ms`, **`avg=1,999.2 ms`**, `max=2,056 ms`, `0` over `3,000 ms`.
+  - **Innings summaries (separate from WS fan-out):** **`2/2`** persisted with `3` highlights each; **generation latency** (innings completion → DB commit, incl. `1,500 ms` mock AI) = **`1,808 ms`, `1,855 ms`**; **WS fan-out** = **`100 / 100`** (`2 × 50` clients across A & B), `min=0 ms`, `p50=2 ms`, `p95=5 ms`, **`max=6 ms`**.
+  - **Durable AI ledger (`ai_usage_events`):** `INNINGS_SUMMARY/SUCCEEDED=2`, `COMMENTARY/SUCCEEDED=30`. *(Local loopback benchmark with mocked AI transport — not a live LLM or public network SLA.)*
+
 ---
 
 ## 5. Measurable Acceptance Criteria Summary

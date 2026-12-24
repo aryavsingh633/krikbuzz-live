@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isPlainObject } from '../../utils/validators.js';
+import type { InningsSummaryDto } from '../innings-summary/innings-summary.types.js';
 import type { RedisManager } from './redis.client.js';
 import { buildEventsChannel } from './redis.config.js';
 
@@ -46,13 +47,24 @@ export type RealtimeEventEnvelope =
       text: string;
       model?: string;
       createdAt?: string;
+    }
+  | {
+      version: 1;
+      type: 'innings.summary';
+      originId: string;
+      matchId: string;
+      cycleNumber: number;
+      inningsNumber: 1 | 2;
+      terminalSeq: number;
+      summary: InningsSummaryDto;
     };
 
 export type DistributiveEventPayload =
   | Omit<Extract<RealtimeEventEnvelope, { type: 'ball' }>, 'version' | 'originId'>
   | Omit<Extract<RealtimeEventEnvelope, { type: 'leaderboard.updated' }>, 'version' | 'originId'>
   | Omit<Extract<RealtimeEventEnvelope, { type: 'chat' }>, 'version' | 'originId'>
-  | Omit<Extract<RealtimeEventEnvelope, { type: 'commentary' }>, 'version' | 'originId'>;
+  | Omit<Extract<RealtimeEventEnvelope, { type: 'commentary' }>, 'version' | 'originId'>
+  | Omit<Extract<RealtimeEventEnvelope, { type: 'innings.summary' }>, 'version' | 'originId'>;
 
 export interface TransportMetrics {
   mode: 'local' | 'redis';
@@ -189,6 +201,62 @@ export function parseRealtimeEnvelope(raw: string): RealtimeEventEnvelope | null
         ...(typeof parsed.createdAt === 'string' && parsed.createdAt.length <= 64
           ? { createdAt: parsed.createdAt }
           : {}),
+      };
+    }
+    case 'innings.summary': {
+      if (
+        !SAFE_POS_INT(parsed.cycleNumber) ||
+        parsed.cycleNumber < 1 ||
+        (parsed.inningsNumber !== 1 && parsed.inningsNumber !== 2) ||
+        !SAFE_POS_INT(parsed.terminalSeq) ||
+        parsed.terminalSeq < 1 ||
+        !isPlainObject(parsed.summary)
+      ) {
+        return null;
+      }
+      const s = parsed.summary;
+      if (
+        typeof s.id !== 'string' ||
+        s.id.length === 0 ||
+        typeof s.matchId !== 'string' ||
+        s.matchId !== parsed.matchId ||
+        typeof s.inningsId !== 'string' ||
+        s.inningsId.length === 0 ||
+        typeof s.matchCycleId !== 'string' ||
+        s.matchCycleId.length === 0 ||
+        (s.inningsNumber !== 1 && s.inningsNumber !== 2) ||
+        !SAFE_POS_INT(s.cycleNumber) ||
+        !SAFE_POS_INT(s.terminalSeq) ||
+        !Array.isArray(s.highlights) ||
+        s.highlights.length !== 3 ||
+        !isPlainObject(s.snapshot) ||
+        typeof s.provider !== 'string' ||
+        typeof s.model !== 'string' ||
+        typeof s.generatedAt !== 'string'
+      ) {
+        return null;
+      }
+      for (const h of s.highlights) {
+        if (
+          !isPlainObject(h) ||
+          typeof h.factId !== 'string' ||
+          typeof h.category !== 'string' ||
+          typeof h.title !== 'string' ||
+          typeof h.description !== 'string' ||
+          typeof h.factLine !== 'string'
+        ) {
+          return null;
+        }
+      }
+      return {
+        version: 1,
+        type: 'innings.summary',
+        originId: parsed.originId,
+        matchId: parsed.matchId,
+        cycleNumber: parsed.cycleNumber,
+        inningsNumber: parsed.inningsNumber,
+        terminalSeq: parsed.terminalSeq,
+        summary: s as unknown as InningsSummaryDto,
       };
     }
     default:

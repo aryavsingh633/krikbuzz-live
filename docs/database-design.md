@@ -250,8 +250,26 @@ CREATE INDEX CONCURRENTLY ball_deliveries_match_cycle_seq_idx
 | `created_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT NOW()` | |
 | `completed_at` | `TIMESTAMPTZ` | `NULL` | |
 
-### 3.13 Optional Phase 12 Table: `innings_summaries` (G2)
-- `id` (UUID PK), `innings_id` (`UNIQUE FK -> innings.id`), `highlights` (`JSONB` array of exactly 3 strings), `model` (`VARCHAR(100)`), `created_at`.
+### 3.13 `innings_summaries` (G2 — Phase 12.2 Applied)
+Applied via forward-only migration `20261224140000_add_innings_summaries` (preserving all four existing migrations and historical data; also adds `'innings_summary'` to `AiUsageFeature`).
+
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| `id` | `UUID` | PK | |
+| `match_id` | `VARCHAR(64)` | `FK -> matches.id` (`RESTRICT`) | |
+| `match_cycle_id` | `UUID` | Composite FK -> `match_cycles(id, match_id)` | |
+| `innings_id` | `UUID` | `UNIQUE`, composite FK -> `innings(id, match_cycle_id, innings_number)` | Exactly 1 canonical summary per completed innings |
+| `innings_number` | `SMALLINT` | `CHECK (innings_number IN (1, 2))` | `UNIQUE(match_cycle_id, innings_number)` |
+| `terminal_seq` | `BIGINT` | `CHECK (terminal_seq >= 1)` | Immutable terminal ball sequence |
+| `highlights` | `JSONB` | `CHECK (jsonb_typeof = 'array' AND jsonb_array_length = 3)` | Exactly 3 validated `{ factId, category, title, description, factLine }` highlights |
+| `snapshot` | `JSONB` | `CHECK (jsonb_typeof = 'object')` | Compact grounded stats snapshot |
+| `provider` | `VARCHAR(20)` | `CHECK (btrim <> '')` | Configured provider (`groq` / `openrouter`) |
+| `model` | `VARCHAR(100)` | `CHECK (btrim <> '')` | Model slug used |
+| `generated_at` | `TIMESTAMPTZ(6)` | `DEFAULT CURRENT_TIMESTAMP` | |
+
+- Index: `(match_id, match_cycle_id, innings_number)` for fast current & historical cycle retrieval.
+- Uniqueness: `UNIQUE(innings_id)`, `UNIQUE(match_cycle_id, innings_number)`, `UNIQUE(innings_id, match_cycle_id, innings_number)`.
+- Durable `ai_jobs`: uses existing `job_type = 'INNINGS_SUMMARY'` with deterministic `dedupe_key = 'innings-summary:<inningsId>'`, enqueued atomically inside the completing delivery transaction (never orphan jobs on rollback).
 
 ---
 

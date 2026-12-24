@@ -14,6 +14,11 @@ import {
   getLatestCommentaryCursorTs,
   type CommentaryBroadcastEvent,
 } from '../commentary/index.js';
+import {
+  fetchInningsSummariesUpdatedSince,
+  getLatestInningsSummaryCursorTs,
+  type InningsSummaryBroadcastEvent,
+} from '../innings-summary/index.js';
 import { fetchBallBatch } from '../matches/matches.service.js';
 import {
   InProcessEventTransport,
@@ -57,6 +62,12 @@ export function createPrismaWsDataAccess(prisma: PrismaClient): WsDataAccess {
     fetchCommentaryUpdatedSince(matchId, sinceCursorTs, limit) {
       return fetchCommentaryUpdatedSince(prisma, matchId, sinceCursorTs, limit);
     },
+    getLatestInningsSummaryCursorTs(matchId) {
+      return getLatestInningsSummaryCursorTs(prisma, matchId);
+    },
+    fetchInningsSummariesUpdatedSince(matchId, sinceCursorTs, limit) {
+      return fetchInningsSummariesUpdatedSince(prisma, matchId, sinceCursorTs, limit);
+    },
   };
 }
 
@@ -79,6 +90,9 @@ export class WebSocketHub {
   private readonly lastCommentaryCursors: Map<string, string | null> = new Map();
   private readonly recentCommentarySeqs: Map<string, Set<number>> = new Map();
   private readonly commentaryReconcileInFlight: Set<string> = new Set();
+  private readonly recentSummaryIds: Map<string, Set<string>> = new Map();
+  private readonly lastSummaryCursors: Map<string, string | null> = new Map();
+  private readonly summaryReconcileInFlight: Set<string> = new Set();
 
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private reconcileTimer: NodeJS.Timeout | null = null;
@@ -162,6 +176,16 @@ export class WebSocketHub {
           createdAt: event.createdAt ?? new Date().toISOString(),
         });
         break;
+      case 'innings.summary':
+        this.broadcastInningsSummary({
+          type: 'innings.summary',
+          matchId: event.matchId,
+          cycleNumber: event.cycleNumber,
+          inningsNumber: event.inningsNumber,
+          terminalSeq: event.terminalSeq,
+          summary: event.summary,
+        });
+        break;
     }
   }
 
@@ -210,11 +234,12 @@ export class WebSocketHub {
     }, this.config.reconcileIntervalMs);
     this.reconcileTimer.unref();
 
-    // Independent low-frequency chat & commentary recovery sweep (never blocks ball replay).
+    // Independent low-frequency chat, commentary & innings summary recovery sweep (never blocks ball replay).
     this.chatReconcileTimer = setInterval(() => {
       for (const matchId of this.rooms.keys()) {
         void this.reconcileChat(matchId);
         void this.reconcileCommentary(matchId);
+        void this.reconcileInningsSummaries(matchId);
       }
     }, 5_000);
     this.chatReconcileTimer.unref();
@@ -306,6 +331,113 @@ export class WebSocketHub {
       model: event.model,
       createdAt: event.createdAt,
     });
+  }
+
+  /**
+   * Broadcasts a newly persisted innings summary with bounded FIFO deduplication.
+   * Never allocates a ball sequence or advances any client replay cursor.
+   */
+  broadcastInningsSummary(event: InningsSummaryBroadcastEvent): void {
+    if (this.closing) return;
+    let seen = this.recentSummaryIds.get(event.matchId);
+    if (!seen) {
+      seen = new Set();
+      this.recentSummaryIds.set(event.matchId, seen);
+    }
+    if (seen.has(event.summary.id)) return;
+    seen.add(event.summary.id);
+    while (seen.size > 200) {
+      const oldest = seen.values().next().value;
+      if (oldest === undefined) break;
+      seen.delete(oldest);
+    }
+    this.broadcastNonBallEvent(event.matchId, event as unknown as Record<string, unknown>);
+  }
+
+  /** Local broadcast + cross-instance Redis Pub/Sub fan-out for completed innings summaries. */
+  publishInningsSummary(event: InningsSummaryBroadcastEvent): void {
+    if (this.closing) return;
+    this.broadcastInningsSummary(event);
+    void this.transport.publish({
+      type: 'innings.summary',
+      matchId: event.matchId,
+      cycleNumber: event.cycleNumber,
+      inningsNumber: event.inningsNumber,
+      terminalSeq: event.terminalSeq,
+      summary: event.summary,
+    });
+  }
+
+  /**
+   * Recovers committed innings summaries whose post-commit WS/Redis publication failed (e.g.,
+   * transient Redis outage). Uses a bounded 15s `generated_at` overlap window plus the
+   * 200-ID FIFO dedupe set — never touches cricket ball sequence cursors.
+   */
+  async reconcileInningsSummaries(matchId: string): Promise<number> {
+    if (
+      this.closing ||
+      !this.dataAccess.getLatestInningsSummaryCursorTs ||
+      !this.dataAccess.fetchInningsSummariesUpdatedSince ||
+      this.summaryReconcileInFlight.has(matchId)
+    ) {
+      return 0;
+    }
+    const room = this.rooms.get(matchId);
+    if (!room || room.size === 0) return 0;
+
+    const OVERLAP_LOOKBACK_MS = 15_000;
+    this.summaryReconcileInFlight.add(matchId);
+    try {
+      if (!this.lastSummaryCursors.has(matchId)) {
+        const latestTs = await this.dataAccess.getLatestInningsSummaryCursorTs(matchId);
+        if (this.closing || !this.rooms.has(matchId)) return 0;
+        if (latestTs) {
+          const seedFrom = subtractMsFromCursorTimestamp(latestTs, OVERLAP_LOOKBACK_MS);
+          const recent = await this.dataAccess.fetchInningsSummariesUpdatedSince(matchId, seedFrom, 50);
+          let seen = this.recentSummaryIds.get(matchId);
+          if (!seen) {
+            seen = new Set();
+            this.recentSummaryIds.set(matchId, seen);
+          }
+          for (const rec of recent) seen.add(rec.dto.id);
+        }
+        this.lastSummaryCursors.set(matchId, latestTs);
+        return 0;
+      }
+
+      const currentTs = this.lastSummaryCursors.get(matchId) ?? null;
+      const sinceTs = currentTs ? subtractMsFromCursorTimestamp(currentTs, OVERLAP_LOOKBACK_MS) : null;
+      const rows = await this.dataAccess.fetchInningsSummariesUpdatedSince(matchId, sinceTs, 50);
+      if (this.closing || !this.rooms.has(matchId) || rows.length === 0) return 0;
+
+      let emitted = 0;
+      let newestTs = currentTs;
+      for (const rec of rows) {
+        const seen = this.recentSummaryIds.get(matchId);
+        if (!seen?.has(rec.dto.id)) {
+          this.broadcastInningsSummary({
+            type: 'innings.summary',
+            matchId: rec.dto.matchId,
+            cycleNumber: rec.dto.cycleNumber,
+            inningsNumber: rec.dto.inningsNumber,
+            terminalSeq: rec.dto.terminalSeq,
+            summary: rec.dto,
+          });
+          emitted += 1;
+        }
+        if (!newestTs || rec.cursorTs > newestTs) {
+          newestTs = rec.cursorTs;
+        }
+      }
+      if (!this.closing && this.rooms.has(matchId) && newestTs) {
+        this.lastSummaryCursors.set(matchId, newestTs);
+      }
+      return emitted;
+    } catch {
+      return 0;
+    } finally {
+      this.summaryReconcileInFlight.delete(matchId);
+    }
   }
 
   private recordSentCommentarySeq(matchId: string, ballSeq: number): void {

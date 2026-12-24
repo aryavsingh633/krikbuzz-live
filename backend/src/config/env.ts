@@ -34,11 +34,13 @@ export interface AppEnv {
   groqModerationModel: string;
   groqCommentaryModel: string;
   groqAskModel: string;
+  groqSummaryModel: string;
   openRouterApiKey: string;
   openRouterBaseUrl: string;
   openRouterModerationModel: string;
   openRouterCommentaryModel: string;
   openRouterAskModel: string;
+  openRouterSummaryModel: string;
   aiModerationTimeoutMs: number;
   aiModerationMaxConcurrent: number;
   aiModerationMaxRequestsPerMinute: number;
@@ -62,6 +64,11 @@ export interface AppEnv {
   aiAskMaxConcurrentGlobal: number;
   aiAskMaxConcurrentPerIp: number;
   aiAskRateLimitPerIpPerMinute: number;
+  aiSummaryEnabled: boolean;
+  aiSummaryTimeoutMs: number;
+  aiSummaryMaxAttempts: number;
+  aiSummaryLeaseMs: number;
+  aiSummaryPollIntervalMs: number;
   redisEnabled: boolean;
   redisUrl: string;
   redisKeyPrefix: string;
@@ -383,6 +390,7 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
   const groqModerationModel = (raw.GROQ_MODERATION_MODEL ?? '').trim();
   const groqCommentaryModel = (raw.GROQ_COMMENTARY_MODEL ?? '').trim();
   const groqAskModel = (raw.GROQ_ASK_MODEL ?? '').trim();
+  const groqSummaryModel = (raw.GROQ_SUMMARY_MODEL ?? groqCommentaryModel).trim();
 
   const openRouterApiKey = (raw.OPENROUTER_API_KEY ?? '').trim();
   const openRouterBaseUrl = validateProviderBaseUrl(
@@ -395,6 +403,7 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
   const openRouterModerationModel = (raw.OPENROUTER_MODERATION_MODEL ?? '').trim();
   const openRouterCommentaryModel = (raw.OPENROUTER_COMMENTARY_MODEL ?? '').trim();
   const openRouterAskModel = (raw.OPENROUTER_ASK_MODEL ?? '').trim();
+  const openRouterSummaryModel = (raw.OPENROUTER_SUMMARY_MODEL ?? openRouterCommentaryModel).trim();
 
   const aiModerationTimeoutMs = parsePositiveInt(
     raw.AI_MODERATION_TIMEOUT_MS,
@@ -586,6 +595,48 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     errors,
   );
 
+  // Automatic AI innings summary worker (G2) — enabled by default when model/credentials exist
+  // because innings complete only once every ~4.5 minutes (~320/day vs ~43,200 balls/day).
+  const rawSummaryEnabled = (raw.AI_SUMMARY_ENABLED ?? 'true').trim().toLowerCase();
+  if (rawSummaryEnabled !== 'true' && rawSummaryEnabled !== 'false') {
+    errors.push(
+      `AI_SUMMARY_ENABLED must be "true" or "false" (received "${raw.AI_SUMMARY_ENABLED}")`,
+    );
+  }
+  const aiSummaryEnabled = rawSummaryEnabled !== 'false';
+  const aiSummaryTimeoutMs = parsePositiveInt(
+    raw.AI_SUMMARY_TIMEOUT_MS,
+    15_000,
+    'AI_SUMMARY_TIMEOUT_MS',
+    1_000,
+    60_000,
+    errors,
+  );
+  const aiSummaryMaxAttempts = parsePositiveInt(
+    raw.AI_SUMMARY_MAX_ATTEMPTS,
+    3,
+    'AI_SUMMARY_MAX_ATTEMPTS',
+    1,
+    10,
+    errors,
+  );
+  const aiSummaryLeaseMs = parsePositiveInt(
+    raw.AI_SUMMARY_LEASE_MS,
+    60_000,
+    'AI_SUMMARY_LEASE_MS',
+    5_000,
+    300_000,
+    errors,
+  );
+  const aiSummaryPollIntervalMs = parsePositiveInt(
+    raw.AI_SUMMARY_POLL_INTERVAL_MS,
+    1_500,
+    'AI_SUMMARY_POLL_INTERVAL_MS',
+    200,
+    30_000,
+    errors,
+  );
+
   // Distributed multi-instance Redis configuration (G1).
   const rawRedisEnabled = (raw.REDIS_ENABLED ?? 'false').trim().toLowerCase();
   if (rawRedisEnabled !== 'true' && rawRedisEnabled !== 'false') {
@@ -671,11 +722,13 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     groqModerationModel,
     groqCommentaryModel,
     groqAskModel,
+    groqSummaryModel,
     openRouterApiKey,
     openRouterBaseUrl,
     openRouterModerationModel,
     openRouterCommentaryModel,
     openRouterAskModel,
+    openRouterSummaryModel,
     aiModerationTimeoutMs,
     aiModerationMaxConcurrent,
     aiModerationMaxRequestsPerMinute,
@@ -699,6 +752,11 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     aiAskMaxConcurrentGlobal,
     aiAskMaxConcurrentPerIp,
     aiAskRateLimitPerIpPerMinute,
+    aiSummaryEnabled,
+    aiSummaryTimeoutMs,
+    aiSummaryMaxAttempts,
+    aiSummaryLeaseMs,
+    aiSummaryPollIntervalMs,
     redisEnabled,
     redisUrl,
     redisKeyPrefix,

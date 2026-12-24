@@ -34,6 +34,7 @@ import {
   createCommentaryRouter,
   type CommentaryRuntimeStatus,
 } from './modules/commentary/index.js';
+import { createInningsSummaryRouter } from './modules/innings-summary/index.js';
 import { createMatchesRouter } from './modules/matches/matches.routes.js';
 import { createMatchesService } from './modules/matches/matches.service.js';
 import { createLeaderboardRouter, createLeaderboardService } from './modules/leaderboard/index.js';
@@ -90,6 +91,8 @@ export interface CreateAppOptions {
         | 'aiAskMaxConcurrentGlobal'
         | 'aiAskMaxConcurrentPerIp'
         | 'aiAskRateLimitPerIpPerMinute'
+        | 'aiSummaryEnabled'
+        | 'aiSummaryMaxAttempts'
       >
     >;
   rateLimiter?: AuthRateLimiter;
@@ -201,7 +204,10 @@ export function createApp(options: CreateAppOptions = {}) {
     const getSimulatorService = (matchId: string) => {
       let existing = simulatorServices.get(matchId);
       if (!existing) {
-        existing = new SimulatorService(prisma, matchId);
+        existing = new SimulatorService(prisma, matchId, undefined, {
+          enabled: options.env?.aiSummaryEnabled ?? true,
+          maxAttempts: options.env?.aiSummaryMaxAttempts ?? 3,
+        });
         simulatorServices.set(matchId, existing);
       }
       return existing;
@@ -378,6 +384,26 @@ export function createApp(options: CreateAppOptions = {}) {
       createCommentaryRouter({
         prisma,
         getStatus: options.getCommentaryStatus,
+      }),
+    );
+
+    // Public read-only AI innings summary endpoint (current & historical match cycles).
+    const summaryReadLimiter = options.redis
+      ? createRedisRateLimiter({
+          redis: options.redis,
+          namespace: 'summary-read',
+          maxRequests: 120,
+          windowMs: 60_000,
+          keyStrategy: 'ip',
+          code: 'RATE_LIMIT_EXCEEDED',
+          message: 'Too many innings summary requests. Please slow down.',
+        })
+      : undefined;
+    app.use(
+      '/api/matches',
+      createInningsSummaryRouter({
+        prisma,
+        readRateLimit: summaryReadLimiter?.middleware,
       }),
     );
 

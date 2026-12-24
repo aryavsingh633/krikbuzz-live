@@ -8,6 +8,7 @@ import { AppShell } from '../components/AppShell';
 import { AskMatchPanel } from '../components/AskMatchPanel';
 import { BallFeedPanel } from '../components/BallFeedPanel';
 import { ChatPanel } from '../components/ChatPanel';
+import { InningsSummaryPanel } from '../components/InningsSummaryPanel';
 import {
   BroadcastIcon,
   ChatIcon,
@@ -23,7 +24,7 @@ import { ScorecardPanel } from '../components/ScorecardPanel';
 import { ConnectionBadge, ErrorBanner, LoadingBlock } from '../components/ui';
 import { useMatchStream } from '../hooks/useMatchStream';
 import { getNextTabIndex } from '../lib/match-ui';
-import type { ChatStreamEvent } from '../types/realtime';
+import type { ChatStreamEvent, InningsSummaryStreamEvent } from '../types/realtime';
 
 type MatchTabId = 'live' | 'scorecard' | 'predictions' | 'leaderboard' | 'chat' | 'ask';
 
@@ -61,6 +62,17 @@ export function LiveMatchPage() {
     [],
   );
 
+  const summaryListenerRef = useRef<((event: InningsSummaryStreamEvent) => void) | null>(null);
+  const handleSummaryEvent = useCallback((event: InningsSummaryStreamEvent) => {
+    summaryListenerRef.current?.(event);
+  }, []);
+  const registerSummaryListener = useCallback(
+    (listener: ((event: InningsSummaryStreamEvent) => void) | null) => {
+      summaryListenerRef.current = listener;
+    },
+    [],
+  );
+
   const {
     status,
     match,
@@ -70,10 +82,15 @@ export function LiveMatchPage() {
     predictionRefreshVersion,
     chatSyncVersion,
     commentarySyncVersion,
+    summarySyncVersion,
     applyCatchUpCommentaries,
     errorMessage,
     retry,
-  } = useMatchStream({ matchId, onChatEvent: handleChatEvent });
+  } = useMatchStream({
+    matchId,
+    onChatEvent: handleChatEvent,
+    onInningsSummaryEvent: handleSummaryEvent,
+  });
 
   const [commentaryMode, setCommentaryMode] = useState<CommentaryStatusMode | null>(null);
   const recentBallsRef = useRef(recentBalls);
@@ -176,8 +193,16 @@ export function LiveMatchPage() {
             role="tabpanel"
             aria-labelledby="match-tab-live"
             hidden={activeTab !== 'live'}
+            className="space-y-4 sm:space-y-5"
           >
             <BallFeedPanel recentBalls={recentBalls} commentaryMode={commentaryMode} />
+            <InningsSummaryPanel
+              matchId={match.id}
+              currentCycleNumber={match.cycleNumber}
+              currentInningsNumber={match.currentInnings?.inningsNumber ?? null}
+              syncVersion={summarySyncVersion}
+              registerSummaryListener={registerSummaryListener}
+            />
           </div>
 
           <div

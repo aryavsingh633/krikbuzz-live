@@ -16,6 +16,7 @@ import type {
   BallEvent,
   ChatStreamEvent,
   ConnectionStatus,
+  InningsSummaryStreamEvent,
   MatchSummary,
 } from '../types/realtime';
 
@@ -35,6 +36,8 @@ export interface UseMatchStreamOptions {
   fetchFn?: typeof fetch;
   /** Optional listener invoked for each live `chat` frame (stored in a ref — never resets WS). */
   onChatEvent?: (event: ChatStreamEvent) => void;
+  /** Optional listener invoked for each live `innings.summary` frame (never resets WS). */
+  onInningsSummaryEvent?: (event: InningsSummaryStreamEvent) => void;
 }
 
 export interface UseMatchStreamResult {
@@ -48,6 +51,8 @@ export interface UseMatchStreamResult {
   chatSyncVersion: number;
   /** Incremented on each WebSocket `connected` event for bounded commentary catch-up. */
   commentarySyncVersion: number;
+  /** Incremented on each WebSocket `connected` event for innings summary recovery. */
+  summarySyncVersion: number;
   /** Attaches catch-up commentary fetched from REST without altering ball ordering or seq. */
   applyCatchUpCommentaries: (items: ReadonlyArray<{ ballSeq: number; text: string }>) => void;
   errorMessage: string | null;
@@ -76,6 +81,7 @@ export function useMatchStream({
   socketFactory = defaultSocketFactory,
   fetchFn = defaultFetch,
   onChatEvent,
+  onInningsSummaryEvent,
 }: UseMatchStreamOptions): UseMatchStreamResult {
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const [match, setMatch] = useState<MatchSummary | null>(null);
@@ -85,19 +91,22 @@ export function useMatchStream({
   const [predictionRefreshVersion, setPredictionRefreshVersion] = useState<number>(0);
   const [chatSyncVersion, setChatSyncVersion] = useState<number>(0);
   const [commentarySyncVersion, setCommentarySyncVersion] = useState<number>(0);
+  const [summarySyncVersion, setSummarySyncVersion] = useState<number>(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState<number>(0);
 
   // Bounded cache handling commentary arriving before/after its corresponding ball delivery.
   const commentaryBySeqRef = useRef<Map<number, string>>(new Map());
 
-  // Store injectable factories & chat callback in refs so inline caller functions never tear down the socket.
+  // Store injectable factories & callbacks in refs so inline caller functions never tear down the socket.
   const socketFactoryRef = useRef(socketFactory);
   const fetchFnRef = useRef(fetchFn);
   const onChatEventRef = useRef(onChatEvent);
+  const onSummaryEventRef = useRef(onInningsSummaryEvent);
   socketFactoryRef.current = socketFactory;
   fetchFnRef.current = fetchFn;
   onChatEventRef.current = onChatEvent;
+  onSummaryEventRef.current = onInningsSummaryEvent;
 
   const disposedRef = useRef(false);
   const generationRef = useRef(0);
@@ -258,6 +267,12 @@ export function useMatchStream({
           onChatEventRef.current?.(msg);
           return;
         }
+        if (msg.type === 'innings.summary') {
+          // Summary event is strictly independent of cricket ball sequence cursors.
+          if (msg.matchId !== matchId) return;
+          onSummaryEventRef.current?.(msg);
+          return;
+        }
         if (msg.type === 'commentary') {
           // Out-of-order commentary never alters ball sequence cursors or triggers /api/matches.
           if (msg.matchId !== matchId) return;
@@ -313,6 +328,7 @@ export function useMatchStream({
           setPredictionRefreshVersion((v) => v + 1);
           setChatSyncVersion((v) => v + 1);
           setCommentarySyncVersion((v) => v + 1);
+          setSummarySyncVersion((v) => v + 1);
           if (stableTimerRef.current === null) {
             stableTimerRef.current = window.setTimeout(() => {
               stableTimerRef.current = null;
@@ -551,6 +567,7 @@ export function useMatchStream({
     predictionRefreshVersion,
     chatSyncVersion,
     commentarySyncVersion,
+    summarySyncVersion,
     applyCatchUpCommentaries,
     errorMessage,
     retry,

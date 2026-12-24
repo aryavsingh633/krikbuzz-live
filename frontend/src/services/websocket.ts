@@ -4,6 +4,7 @@ import type {
   ChatStreamEvent,
   CommentaryStreamEvent,
   ConnectedEvent,
+  InningsSummaryStreamEvent,
   LeaderboardUpdatedEvent,
   ServerStreamEvent,
   WsErrorEvent,
@@ -128,6 +129,29 @@ export function parseServerStreamEvent(raw: string): ServerStreamEvent | null {
       return null;
     }
     return parsed as unknown as CommentaryStreamEvent;
+  }
+
+  if (parsed.type === 'innings.summary') {
+    const s = parsed.summary;
+    if (
+      typeof parsed.matchId !== 'string' ||
+      typeof parsed.cycleNumber !== 'number' ||
+      !Number.isSafeInteger(parsed.cycleNumber) ||
+      parsed.cycleNumber < 1 ||
+      (parsed.inningsNumber !== 1 && parsed.inningsNumber !== 2) ||
+      typeof parsed.terminalSeq !== 'number' ||
+      !Number.isSafeInteger(parsed.terminalSeq) ||
+      parsed.terminalSeq < 1 ||
+      !isObject(s) ||
+      typeof s.id !== 'string' ||
+      typeof s.inningsId !== 'string' ||
+      !Array.isArray(s.highlights) ||
+      s.highlights.length !== 3 ||
+      !isObject(s.snapshot)
+    ) {
+      return null;
+    }
+    return parsed as unknown as InningsSummaryStreamEvent;
   }
 
   if (parsed.type === 'ball') {

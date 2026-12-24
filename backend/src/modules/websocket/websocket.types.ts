@@ -1,6 +1,7 @@
 import type { WebSocket } from 'ws';
 import type { ChatHistoryCursor, ChatMessageRecord } from '../chat/chat.types.js';
 import type { CommentaryRecord } from '../commentary/commentary.types.js';
+import type { InningsSummaryDto } from '../innings-summary/innings-summary.types.js';
 import type { BallDto } from '../matches/matches.types.js';
 
 export type WsConnectionState = 'REPLAYING' | 'LIVE' | 'CLOSING' | 'CLOSED';
@@ -92,4 +93,11 @@ export interface WsDataAccess {
     sinceCursorTs: string | null,
     limit: number,
   ): Promise<CommentaryRecord[]>;
+  /** Optional innings summary recovery hooks (independent of cricket delivery sequence). */
+  getLatestInningsSummaryCursorTs?(matchId: string): Promise<string | null>;
+  fetchInningsSummariesUpdatedSince?(
+    matchId: string,
+    sinceCursorTs: string | null,
+    limit: number,
+  ): Promise<Array<{ dto: InningsSummaryDto; cursorTs: string }>>;
 }

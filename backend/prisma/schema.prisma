@@ -85,9 +85,10 @@ enum AiJobStatus {
 }
 
 enum AiUsageFeature {
-  MODERATION @map("moderation")
-  COMMENTARY @map("commentary")
-  ASK        @map("ask")
+  MODERATION      @map("moderation")
+  COMMENTARY      @map("commentary")
+  ASK             @map("ask")
+  INNINGS_SUMMARY @map("innings_summary")
 }
 
 enum AiUsageOutcome {
@@ -178,10 +179,11 @@ model Match {
   currentCycle MatchCycle?     @relation("ActiveCycle", fields: [currentCycleId, id], references: [id, matchId], onDelete: Restrict)
   cycles       MatchCycle[]    @relation("MatchCycles")
   lease        SimulatorLease?
-  deliveries   BallDelivery[]
-  predictions  Prediction[]
-  chatMessages ChatMessage[]
-  commentaries AiCommentary[]
+  deliveries        BallDelivery[]
+  predictions       Prediction[]
+  chatMessages      ChatMessage[]
+  commentaries      AiCommentary[]
+  inningsSummaries  InningsSummary[]
 
   @@map("matches")
 }
@@ -223,6 +225,7 @@ model MatchCycle {
   deliveries       BallDelivery[]
   overResults      OverResult[]
   predictions      Prediction[]
+  inningsSummaries InningsSummary[]
 
   @@unique([matchId, cycleNumber])
   @@unique([id, matchId])
@@ -263,6 +266,7 @@ model Innings {
   previousBowler Player?        @relation("PreviousBowlerInnings", fields: [previousBowlerId], references: [id], onDelete: Restrict)
   deliveries     BallDelivery[]
   overResults    OverResult[]
+  summary        InningsSummary?
 
   @@unique([matchCycleId, inningsNumber])
   @@unique([id, matchCycleId, inningsNumber])
@@ -423,8 +427,33 @@ model AiJob {
   @@map("ai_jobs")
 }
 
+/// Exactly one canonical AI-generated innings summary per completed innings.
+/// Composite FKs guarantee match, cycle, and innings consistency at the PostgreSQL level.
+model InningsSummary {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  matchId       String   @map("match_id") @db.VarChar(64)
+  matchCycleId  String   @map("match_cycle_id") @db.Uuid
+  inningsId     String   @unique @map("innings_id") @db.Uuid
+  inningsNumber Int      @map("innings_number") @db.SmallInt
+  terminalSeq   BigInt   @map("terminal_seq")
+  highlights    Json     @db.JsonB
+  snapshot      Json     @db.JsonB
+  provider      String   @db.VarChar(20)
+  model         String   @db.VarChar(100)
+  generatedAt   DateTime @default(now()) @map("generated_at") @db.Timestamptz(6)
+
+  match      Match      @relation(fields: [matchId], references: [id], onDelete: Restrict)
+  matchCycle MatchCycle @relation(fields: [matchCycleId, matchId], references: [id, matchId], onDelete: Restrict)
+  innings    Innings    @relation(fields: [inningsId, matchCycleId, inningsNumber], references: [id, matchCycleId, inningsNumber], onDelete: Restrict)
+
+  @@unique([matchCycleId, inningsNumber])
+  @@unique([inningsId, matchCycleId, inningsNumber])
+  @@index([matchId, matchCycleId, inningsNumber])
+  @@map("innings_summaries")
+}
+
 /// Durable provider usage & quota ledger surviving restarts across commentary,
-/// chat moderation, Ask the Match, retries, failed calls, and unknown outcomes.
+/// chat moderation, Ask the Match, innings summaries, retries, failed calls, and unknown outcomes.
 /// NEVER stores API keys, prompts, fan messages, or raw provider response bodies.
 model AiUsageEvent {
   id              String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid

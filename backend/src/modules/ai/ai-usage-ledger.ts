@@ -179,17 +179,27 @@ export class DurableAiBudgetManager implements AiQuotaController {
     const safeEstimate = Math.max(0, Math.round(estimatedTokens));
     const safeModel = model.trim().slice(0, 100) || 'unknown';
     const provider = this.config.provider;
-    const isBackground = feature === 'commentary';
-    const effectiveRpm = isBackground
-      ? Math.max(0, this.config.maxRequestsPerMinute - this.config.interactiveReservedRpm)
-      : this.config.maxRequestsPerMinute;
-    const effectiveRpd = isBackground
-      ? Math.max(0, this.config.maxRequestsPerDay - this.config.interactiveReservedRpd)
-      : this.config.maxRequestsPerDay;
+    // Strict 3-tier priority: interactive (moderation, ask) > innings_summary > commentary.
+    // - Commentary yields 100% of interactiveReserved* so ball queues cannot starve summaries or users.
+    // - Innings summaries yield half of interactiveReserved* so summaries never exhaust the strict
+    //   interactive reserve protecting live chat moderation and Ask the Match.
+    const reserveMultiplier =
+      feature === 'commentary' ? 1 : feature === 'innings_summary' ? 0.5 : 0;
+    const effectiveRpm = Math.max(
+      0,
+      this.config.maxRequestsPerMinute - Math.ceil(this.config.interactiveReservedRpm * reserveMultiplier),
+    );
+    const effectiveRpd = Math.max(
+      0,
+      this.config.maxRequestsPerDay - Math.ceil(this.config.interactiveReservedRpd * reserveMultiplier),
+    );
     const maxTpd = this.config.maxTokensPerDay;
     const effectiveTpd =
       maxTpd !== undefined
-        ? Math.max(0, maxTpd - (isBackground ? (this.config.interactiveReservedTpd ?? 0) : 0))
+        ? Math.max(
+            0,
+            maxTpd - Math.ceil((this.config.interactiveReservedTpd ?? 0) * reserveMultiplier),
+          )
         : null;
     const featureCap = this.config.featureMaxRpm?.[feature];
     const leaseSec = Math.max(5, Math.ceil(this.leaseMs / 1000));

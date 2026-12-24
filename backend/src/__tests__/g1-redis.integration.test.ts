@@ -469,7 +469,7 @@ describe('Phase 12.1 G1 — Redis Pub/Sub & Multi-Instance Scaling', () => {
 
   it('prevents duplicate AI job claims and oversubscribed shared quotas across two instances', async () => {
     const budgetCfg = {
-      provider: 'groq' as const,
+      provider: 'openrouter' as const,
       maxRequestsPerMinute: 10,
       maxRequestsPerDay: 100,
       maxTokensPerMinute: 10_000,
@@ -491,6 +491,7 @@ describe('Phase 12.1 G1 — Redis Pub/Sub & Multi-Instance Scaling', () => {
         await r.reservation.settle({ outcome: 'SUCCEEDED', actualTokens: 150, statusCode: 200 });
       }
     }
+    await db.prisma.aiUsageEvent.deleteMany({ where: { model: `${prefix}-quota` } });
 
     // Two concurrent workers claim commentary jobs -> SKIP LOCKED guarantees disjoint ownership.
     const ball = await db.prisma.ballDelivery.findFirstOrThrow({
