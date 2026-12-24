@@ -69,6 +69,15 @@ export interface AppEnv {
   aiSummaryMaxAttempts: number;
   aiSummaryLeaseMs: number;
   aiSummaryPollIntervalMs: number;
+  pushEnabled: boolean;
+  vapidPublicKey: string;
+  vapidPrivateKey: string;
+  vapidSubject: string;
+  pushWorkerConcurrency: number;
+  pushRequestTimeoutMs: number;
+  pushMaxAttempts: number;
+  pushJobLeaseMs: number;
+  pushNotificationTtlSeconds: number;
   redisEnabled: boolean;
   redisUrl: string;
   redisKeyPrefix: string;
@@ -637,6 +646,70 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     errors,
   );
 
+  // Web Push wicket notifications (B1) — disabled by default until VAPID keys are generated.
+  const rawPushEnabled = (raw.PUSH_ENABLED ?? 'false').trim().toLowerCase();
+  if (rawPushEnabled !== 'true' && rawPushEnabled !== 'false') {
+    errors.push(`PUSH_ENABLED must be "true" or "false" (received "${raw.PUSH_ENABLED}")`);
+  }
+  const pushEnabled = rawPushEnabled === 'true';
+  const vapidPublicKey = (raw.VAPID_PUBLIC_KEY ?? '').trim();
+  const vapidPrivateKey = (raw.VAPID_PRIVATE_KEY ?? '').trim();
+  const vapidSubject = (raw.VAPID_SUBJECT ?? '').trim();
+  if (pushEnabled) {
+    if (!vapidPublicKey || !/^[A-Za-z0-9_-]{60,120}$/.test(vapidPublicKey)) {
+      errors.push('VAPID_PUBLIC_KEY must be a valid base64url VAPID public key when PUSH_ENABLED=true');
+    }
+    if (!vapidPrivateKey || !/^[A-Za-z0-9_-]{32,80}$/.test(vapidPrivateKey)) {
+      errors.push('VAPID_PRIVATE_KEY must be a valid base64url VAPID private key when PUSH_ENABLED=true');
+    }
+    if (
+      !vapidSubject ||
+      (!vapidSubject.startsWith('mailto:') && !vapidSubject.startsWith('https://'))
+    ) {
+      errors.push('VAPID_SUBJECT must start with "mailto:" or "https://" when PUSH_ENABLED=true');
+    }
+  }
+  const pushWorkerConcurrency = parsePositiveInt(
+    raw.PUSH_WORKER_CONCURRENCY,
+    5,
+    'PUSH_WORKER_CONCURRENCY',
+    1,
+    20,
+    errors,
+  );
+  const pushRequestTimeoutMs = parsePositiveInt(
+    raw.PUSH_REQUEST_TIMEOUT_MS,
+    5_000,
+    'PUSH_REQUEST_TIMEOUT_MS',
+    1_000,
+    30_000,
+    errors,
+  );
+  const pushMaxAttempts = parsePositiveInt(
+    raw.PUSH_MAX_ATTEMPTS,
+    3,
+    'PUSH_MAX_ATTEMPTS',
+    1,
+    10,
+    errors,
+  );
+  const pushJobLeaseMs = parsePositiveInt(
+    raw.PUSH_JOB_LEASE_MS,
+    30_000,
+    'PUSH_JOB_LEASE_MS',
+    5_000,
+    300_000,
+    errors,
+  );
+  const pushNotificationTtlSeconds = parsePositiveInt(
+    raw.PUSH_NOTIFICATION_TTL_SECONDS,
+    180,
+    'PUSH_NOTIFICATION_TTL_SECONDS',
+    30,
+    3_600,
+    errors,
+  );
+
   // Distributed multi-instance Redis configuration (G1).
   const rawRedisEnabled = (raw.REDIS_ENABLED ?? 'false').trim().toLowerCase();
   if (rawRedisEnabled !== 'true' && rawRedisEnabled !== 'false') {
@@ -757,6 +830,15 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     aiSummaryMaxAttempts,
     aiSummaryLeaseMs,
     aiSummaryPollIntervalMs,
+    pushEnabled,
+    vapidPublicKey,
+    vapidPrivateKey,
+    vapidSubject,
+    pushWorkerConcurrency,
+    pushRequestTimeoutMs,
+    pushMaxAttempts,
+    pushJobLeaseMs,
+    pushNotificationTtlSeconds,
     redisEnabled,
     redisUrl,
     redisKeyPrefix,

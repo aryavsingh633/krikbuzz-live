@@ -309,3 +309,8 @@
 | `GET` | `/api/matches/:id/predictions/me` | Bearer | Show the signed-in fan's pending & settled predictions for the current cycle |
 | `GET` | `/api/health/ready` | Public | Readiness check verifying PostgreSQL connectivity (for Docker/ops) |
 | `GET` | `/api/matches/:id/innings-summaries[?cycle=N]` | Public | *(Phase 12.2 — G2)* Read-only persisted AI innings summaries (3 validated highlights + grounded stats snapshot) and job status (`PENDING \| PROCESSING \| COMPLETED \| FAILED \| UNAVAILABLE`) for the active cycle or explicit historical cycle `N`. Rejects invalid `cycle` with `400`, missing match/cycle with `404`. Never exposes prompts, credentials, or raw provider responses. |
+| `GET` | `/api/push/config` | Public | *(Phase 13.1 — B1)* Returns `{ enabled, vapidPublicKey }` (never exposes `VAPID_PRIVATE_KEY`). |
+| `GET` | `/api/push/subscriptions` | Bearer | *(Phase 13.1 — B1)* Safe multi-device subscription metadata (`endpointOrigin`, `status`, `preferences`, `lastSuccessAt` — never raw secrets). |
+| `POST` | `/api/push/subscriptions` | Bearer | *(Phase 13.1 — B1)* Registers/updates an owned SSRF-validated HTTPS browser push subscription (max 10/user; `409 ENDPOINT_ALREADY_OWNED` blocks cross-account hijacking). |
+| `DELETE` | `/api/push/subscriptions/:id` | Bearer | *(Phase 13.1 — B1)* Deletes an owned subscription (`404` otherwise). |
+| `PATCH` | `/api/push/subscriptions/:id/preferences` | Bearer | *(Phase 13.1 — B1)* Toggles match-specific wicket alert preference `{ matchId, enabled }` on an owned subscription. |

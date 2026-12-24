@@ -151,6 +151,14 @@ Latency is measured from post-commit `onDeliveryCommitted` timestamp to parsed `
   - **Innings summaries (separate from WS fan-out):** **`2/2`** persisted with `3` highlights each; **generation latency** (innings completion → DB commit, incl. `1,500 ms` mock AI) = **`1,808 ms`, `1,855 ms`**; **WS fan-out** = **`100 / 100`** (`2 × 50` clients across A & B), `min=0 ms`, `p50=2 ms`, `p95=5 ms`, **`max=6 ms`**.
   - **Durable AI ledger (`ai_usage_events`):** `INNINGS_SUMMARY/SUCCEEDED=2`, `COMMENTARY/SUCCEEDED=30`. *(Local loopback benchmark with mocked AI transport — not a live LLM or public network SLA.)*
 
+### 4.7 B1 Wicket Web Push Verification (`bench-b1-multiprocess.ts`)
+- **Two-independent-process 50-client live benchmark (25 on A + 25 on B, ALL clients connected BEFORE ball #1, 20-over format, 2 mocked subscriptions, `250 ms` delayed mock push sender):**
+  - **Processes:** **A** (`PID 956185`, port `42035`, RSS `223.20 MB`, CPU `7.82s user / 0.73s sys`, `commentary=18`) and **B** (`PID 956100`, port `43575`, RSS `236.88 MB`, CPU `9.59s user / 0.84s sys`, `commentary=13`).
+  - **Exact Redis Pub/Sub parity:** A `published=40` = B `received=40`; B `published=78` = A `received=78`; `publishErrors=0`, `ignoredInvalid=0`.
+  - **Pure live balls (0 replayed):** **`3,000 / 3,000`**, `0` missing, `0` dupes, `0` OOO, `0` over `1,000 ms`; latency `min=6 ms`, `mean=10.35 ms`, `p50=10 ms`, `p95=16 ms`, `p99=29 ms`, **`max=44 ms`**.
+  - **Simulator cadence:** `samples=60`, `min=1,950 ms`, **`avg=1,999.7 ms`**, `max=2,028 ms`, `0` over `3,000 ms`.
+  - **Wicket push notifications:** **`wicketJobs=5`**, **`deliveryAttempts=10`**, **`deliveryAcceptedInWorker=10`**, **`deliveryAcceptedInDb=10`**, latency `min=249 ms`, `avg=252.1 ms`, **`max=261 ms`**. *(Mocked push sender over local loopback — not a real push-service or device-display SLA.)*
+
 ---
 
 ## 5. Measurable Acceptance Criteria Summary

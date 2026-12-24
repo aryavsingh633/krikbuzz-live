@@ -15,6 +15,10 @@ import {
 } from '../commentary/index.js';
 import { enqueueInningsSummaryJobInTx } from '../innings-summary/index.js';
 import {
+  buildWicketNotificationPayload,
+  enqueueWicketPushJobInTx,
+} from '../push/index.js';
+import {
   settlePredictionsForOver,
   voidUnplayedPendingPredictions,
 } from '../predictions/predictions.settlement.js';
@@ -79,6 +83,12 @@ export interface SimulatorSummaryOptions {
   maxAttempts: number;
 }
 
+export interface SimulatorPushOptions {
+  enabled: boolean;
+  maxAttempts: number;
+  expiryMs?: number;
+}
+
 export class SimulatorService {
   private cachedContext: ActiveMatchContext | null = null;
   private readonly listeners: Set<DeliveryCommittedListener> = new Set();
@@ -89,6 +99,7 @@ export class SimulatorService {
     private readonly matchId: string,
     private readonly commentaryOptions?: SimulatorCommentaryOptions,
     private readonly summaryOptions?: SimulatorSummaryOptions,
+    private readonly pushOptions?: SimulatorPushOptions,
   ) {}
 
   onDeliveryCommitted(listener: DeliveryCommittedListener): () => void {
@@ -218,6 +229,35 @@ export class SimulatorService {
                 `[simulator] Commentary job skipped due to backlog cap (match=${this.matchId}, seq=${safeSeq}, maxPendingBacklog=${this.commentaryOptions.maxPendingBacklog})`,
               );
             }
+          }
+
+          // 7c. Enqueue exactly one durable wicket push notification job INSIDE this same tx.
+          //     Covers every valid wicket type (including run-outs on illegal deliveries).
+          //     Rolls back atomically if the transaction fails; ZERO AI or network calls here.
+          if (this.pushOptions?.enabled && outcome.delivery.isWicket && outcome.delivery.wicketType) {
+            const dismissedId = outcome.delivery.dismissedPlayerId ?? outcome.delivery.batterId;
+            const dismissedPlayer = ctx.inningsState.battingTeam.players.find((p) => p.id === dismissedId);
+            const wicketPayload = buildWicketNotificationPayload({
+              matchId: this.matchId,
+              cycleNumber: ctx.cycleNumber,
+              seq: safeSeq,
+              battingTeamCode: outcome.state.battingTeam.code,
+              dismissedBatterName: dismissedPlayer?.name ?? 'Batter',
+              wicketType: outcome.delivery.wicketType,
+              scoreRunsAfter: outcome.state.totalRuns,
+              wicketsAfter: outcome.state.wickets,
+              legalBallsAfter: outcome.state.legalBalls,
+              timestampIso: now.toISOString(),
+            });
+            await enqueueWicketPushJobInTx(tx, {
+              matchId: this.matchId,
+              matchCycleId: ctx.cycleId,
+              ballDeliveryId: savedDelivery.id,
+              seq: nextSeq,
+              payload: wicketPayload,
+              maxAttempts: this.pushOptions.maxAttempts,
+              expiryMs: this.pushOptions.expiryMs,
+            });
           }
 
           // 8. Persist updated active Innings aggregates.

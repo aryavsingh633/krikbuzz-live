@@ -271,6 +271,13 @@ Applied via forward-only migration `20261224140000_add_innings_summaries` (prese
 - Uniqueness: `UNIQUE(innings_id)`, `UNIQUE(match_cycle_id, innings_number)`, `UNIQUE(innings_id, match_cycle_id, innings_number)`.
 - Durable `ai_jobs`: uses existing `job_type = 'INNINGS_SUMMARY'` with deterministic `dedupe_key = 'innings-summary:<inningsId>'`, enqueued atomically inside the completing delivery transaction (never orphan jobs on rollback).
 
+### 3.14 Web Push Wicket Notifications (B1 — Phase 13.1 Applied)
+Applied via forward-only migration `20261224142000_add_web_push_wicket_notifications` (verified on `krikbuzz_dev`, `krikbuzz_test`, and fresh DB; all 5 earlier migrations preserved):
+- **`push_subscriptions`:** multi-device subscriptions per user (`ON DELETE CASCADE`), unique HTTPS `endpoint` (`CHECK endpoint LIKE 'https://%' AND char_length <= 2048`), `p256dh`, `auth`, optional sanitized `user_agent`, `status` (`ACTIVE|DISABLED|EXPIRED`), `last_success_at`.
+- **`push_match_preferences`:** per-subscription match alert toggle (`UNIQUE(subscription_id, match_id)`), persisting across match cycles on permanent match IDs.
+- **`push_notification_jobs`:** decoupled from AI quotas; composite FKs to `match_cycles` and `ball_deliveries(id, match_id, seq)`; unique `dedupe_key = 'wicket-push:<ballDeliveryId>'`; `worker_id` + `fencing_epoch` + `lease_until` + `expires_at` (5 min default prevents stale alerts); partial active queue index.
+- **`push_notification_deliveries`:** per-`(job_id, subscription_id)` unique tracking (`PENDING|ACCEPTED|EXPIRED_SUB|FAILED`), HTTP status code, retry schedule, and acceptance timestamp.
+
 ---
 
 ## 4. Critical Indexes

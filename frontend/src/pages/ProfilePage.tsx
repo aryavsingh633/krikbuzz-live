@@ -9,6 +9,7 @@ import {
 } from '../api/predictions';
 import { AppShell } from '../components/AppShell';
 import { RefreshIcon, UserIcon } from '../components/Icons';
+import { PushSubscriptionsCard } from '../components/PushSubscriptionsCard';
 import {
   Card,
   EmptyState,
@@ -222,6 +223,8 @@ export function ProfilePage() {
             )}
           </div>
         </Card>
+
+        <PushSubscriptionsCard />
       </div>
     </AppShell>
   );

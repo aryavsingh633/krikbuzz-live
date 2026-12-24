@@ -39,6 +39,7 @@ import { createMatchesRouter } from './modules/matches/matches.routes.js';
 import { createMatchesService } from './modules/matches/matches.service.js';
 import { createLeaderboardRouter, createLeaderboardService } from './modules/leaderboard/index.js';
 import { createPredictionsRouter, createPredictionsService } from './modules/predictions/index.js';
+import { createPushRouter } from './modules/push/index.js';
 import {
   createDistributedAuthRateLimiter,
   createRedisRateLimiter,
@@ -93,6 +94,10 @@ export interface CreateAppOptions {
         | 'aiAskRateLimitPerIpPerMinute'
         | 'aiSummaryEnabled'
         | 'aiSummaryMaxAttempts'
+        | 'pushEnabled'
+        | 'vapidPublicKey'
+        | 'pushMaxAttempts'
+        | 'pushNotificationTtlSeconds'
       >
     >;
   rateLimiter?: AuthRateLimiter;
@@ -204,10 +209,20 @@ export function createApp(options: CreateAppOptions = {}) {
     const getSimulatorService = (matchId: string) => {
       let existing = simulatorServices.get(matchId);
       if (!existing) {
-        existing = new SimulatorService(prisma, matchId, undefined, {
-          enabled: options.env?.aiSummaryEnabled ?? true,
-          maxAttempts: options.env?.aiSummaryMaxAttempts ?? 3,
-        });
+        existing = new SimulatorService(
+          prisma,
+          matchId,
+          undefined,
+          {
+            enabled: options.env?.aiSummaryEnabled ?? true,
+            maxAttempts: options.env?.aiSummaryMaxAttempts ?? 3,
+          },
+          {
+            enabled: options.env?.pushEnabled ?? false,
+            maxAttempts: options.env?.pushMaxAttempts ?? 3,
+            expiryMs: (options.env?.pushNotificationTtlSeconds ?? 180) * 1_000,
+          },
+        );
         simulatorServices.set(matchId, existing);
       }
       return existing;
@@ -448,6 +463,53 @@ export function createApp(options: CreateAppOptions = {}) {
         maxConcurrentGlobal:
           options.env.aiAskMaxConcurrentGlobal ?? (aiProvider === 'groq' ? 2 : 10),
         maxConcurrentPerIp: options.env.aiAskMaxConcurrentPerIp ?? 2,
+      }),
+    );
+
+    // Web Push config & authenticated subscription management (B1).
+    const pushWriteLimiter = options.redis
+      ? createRedisRateLimiter({
+          redis: options.redis,
+          namespace: 'push-write',
+          maxRequests: 30,
+          windowMs: 60_000,
+          keyStrategy: 'user',
+          code: 'RATE_LIMIT_EXCEEDED',
+          message: 'Too many push subscription updates. Please slow down.',
+        })
+      : createChatRateLimiter({
+          maxRequests: 30,
+          windowMs: 60_000,
+          keyStrategy: 'user',
+          code: 'RATE_LIMIT_EXCEEDED',
+          message: 'Too many push subscription updates. Please slow down.',
+        });
+    const pushReadLimiter = options.redis
+      ? createRedisRateLimiter({
+          redis: options.redis,
+          namespace: 'push-read',
+          maxRequests: 120,
+          windowMs: 60_000,
+          keyStrategy: 'ip',
+          code: 'RATE_LIMIT_EXCEEDED',
+          message: 'Too many push config/list requests. Please slow down.',
+        })
+      : createChatRateLimiter({
+          maxRequests: 120,
+          windowMs: 60_000,
+          keyStrategy: 'ip',
+          code: 'RATE_LIMIT_EXCEEDED',
+          message: 'Too many push config/list requests. Please slow down.',
+        });
+    app.use(
+      '/api/push',
+      createPushRouter({
+        prisma,
+        enabled: options.env.pushEnabled ?? false,
+        vapidPublicKey: options.env.vapidPublicKey ?? '',
+        authenticate,
+        writeRateLimit: pushWriteLimiter.middleware,
+        readRateLimit: pushReadLimiter.middleware,
       }),
     );
   }

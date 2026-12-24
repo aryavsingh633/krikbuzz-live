@@ -21,6 +21,7 @@ import { LeaderboardPanel } from '../components/LeaderboardPanel';
 import { PredictionPanel } from '../components/PredictionPanel';
 import { ScoreboardHeader } from '../components/ScoreboardHeader';
 import { ScorecardPanel } from '../components/ScorecardPanel';
+import { WicketAlertControl } from '../components/WicketAlertControl';
 import { ConnectionBadge, ErrorBanner, LoadingBlock } from '../components/ui';
 import { useMatchStream } from '../hooks/useMatchStream';
 import { getNextTabIndex } from '../lib/match-ui';
@@ -195,6 +196,7 @@ export function LiveMatchPage() {
             hidden={activeTab !== 'live'}
             className="space-y-4 sm:space-y-5"
           >
+            <WicketAlertControl matchId={match.id} />
             <BallFeedPanel recentBalls={recentBalls} commentaryMode={commentaryMode} />
             <InningsSummaryPanel
               matchId={match.id}

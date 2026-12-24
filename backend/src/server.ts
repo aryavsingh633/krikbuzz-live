@@ -19,6 +19,10 @@ import {
   createInningsSummaryService,
 } from './modules/innings-summary/index.js';
 import {
+  createWebPushSender,
+  PushNotificationWorker,
+} from './modules/push/index.js';
+import {
   createDistributedAuthRateLimiter,
   createRedisManager,
   createRedisRateLimiter,
@@ -60,6 +64,11 @@ async function main() {
     {
       enabled: env.aiSummaryEnabled,
       maxAttempts: env.aiSummaryMaxAttempts,
+    },
+    {
+      enabled: env.pushEnabled,
+      maxAttempts: env.pushMaxAttempts,
+      expiryMs: env.pushNotificationTtlSeconds * 1_000,
     },
   );
   await demoSimulatorService.recover();
@@ -256,6 +265,31 @@ async function main() {
     },
   );
 
+  const pushConfigured = Boolean(
+    env.pushEnabled && env.vapidPublicKey && env.vapidPrivateKey && env.vapidSubject,
+  );
+  const pushWorker = pushConfigured
+    ? new PushNotificationWorker(
+        db.prisma,
+        createWebPushSender({
+          vapidPublicKey: env.vapidPublicKey,
+          vapidPrivateKey: env.vapidPrivateKey,
+          vapidSubject: env.vapidSubject,
+        }),
+        {
+          enabled: env.pushEnabled,
+          configured: true,
+          concurrency: env.pushWorkerConcurrency,
+          requestTimeoutMs: env.pushRequestTimeoutMs,
+          ttlSeconds: env.pushNotificationTtlSeconds,
+          leaseMs: env.pushJobLeaseMs,
+        },
+      )
+    : null;
+  console.log(
+    `[push] enabled=${env.pushEnabled} configured=${pushConfigured} concurrency=${env.pushWorkerConcurrency} ttlSec=${env.pushNotificationTtlSeconds}`,
+  );
+
   const app = createApp({
     prisma: db.prisma,
     env,
@@ -295,6 +329,9 @@ async function main() {
     // stop WS upgrades/timers/sockets -> close rate limiters & HTTP server -> disconnect DB.
     if (scheduler) {
       await scheduler.stop();
+    }
+    if (pushWorker) {
+      await pushWorker.stop();
     }
     await summaryWorker.stop();
     await commentaryWorker.stop();
@@ -340,6 +377,7 @@ async function main() {
     }
     commentaryWorker.start();
     summaryWorker.start();
+    pushWorker?.start();
     console.log(`[commentary-worker] status=${commentaryWorker.getWorkerState()}`);
   });
 }

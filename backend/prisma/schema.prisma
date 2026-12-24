@@ -98,6 +98,27 @@ enum AiUsageOutcome {
   UNKNOWN
 }
 
+enum PushSubscriptionStatus {
+  ACTIVE
+  DISABLED
+  EXPIRED
+}
+
+enum PushJobStatus {
+  PENDING
+  PROCESSING
+  DONE
+  FAILED
+  EXPIRED
+}
+
+enum PushDeliveryStatus {
+  PENDING
+  ACCEPTED
+  EXPIRED_SUB
+  FAILED
+}
+
 /// Application user account. Public signup always assigns Role.FAN server-side.
 /// Email is stored lowercased and trimmed (enforced by both app logic and DB CHECK constraint).
 model User {
@@ -109,8 +130,9 @@ model User {
   createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt    DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  predictions  Prediction[]
-  chatMessages ChatMessage[]
+  predictions       Prediction[]
+  chatMessages      ChatMessage[]
+  pushSubscriptions PushSubscription[]
 
   @@map("users")
 }
@@ -182,8 +204,10 @@ model Match {
   deliveries        BallDelivery[]
   predictions       Prediction[]
   chatMessages      ChatMessage[]
-  commentaries      AiCommentary[]
-  inningsSummaries  InningsSummary[]
+  commentaries        AiCommentary[]
+  inningsSummaries    InningsSummary[]
+  pushPreferences     PushMatchPreference[]
+  pushNotificationJobs PushNotificationJob[]
 
   @@map("matches")
 }
@@ -225,7 +249,8 @@ model MatchCycle {
   deliveries       BallDelivery[]
   overResults      OverResult[]
   predictions      Prediction[]
-  inningsSummaries InningsSummary[]
+  inningsSummaries     InningsSummary[]
+  pushNotificationJobs PushNotificationJob[]
 
   @@unique([matchId, cycleNumber])
   @@unique([id, matchId])
@@ -319,6 +344,7 @@ model BallDelivery {
   dismissedPlayer Player?       @relation("DismissedDeliveries", fields: [dismissedPlayerId], references: [id], onDelete: Restrict)
   incomingBatter  Player?       @relation("IncomingBatterDeliveries", fields: [incomingBatterId], references: [id], onDelete: Restrict)
   commentary      AiCommentary?
+  pushJob         PushNotificationJob?
 
   @@unique([matchId, seq])
   @@unique([id, matchId, seq])
@@ -473,4 +499,96 @@ model AiUsageEvent {
   @@index([provider, createdAt(sort: Desc)])
   @@index([outcome, leaseUntil])
   @@map("ai_usage_events")
+}
+
+/// Registered browser Web Push subscription belonging to a single authenticated user.
+/// Multiple devices per user are supported; endpoint ownership is strictly unique.
+model PushSubscription {
+  id            String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId        String                 @map("user_id") @db.Uuid
+  endpoint      String                 @unique
+  p256dh        String                 @db.VarChar(255)
+  auth          String                 @db.VarChar(255)
+  userAgent     String?                @map("user_agent") @db.VarChar(180)
+  status        PushSubscriptionStatus @default(ACTIVE)
+  lastSuccessAt DateTime?              @map("last_success_at") @db.Timestamptz(6)
+  createdAt     DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime               @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user        User                       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  preferences PushMatchPreference[]
+  deliveries  PushNotificationDelivery[]
+
+  @@index([userId, status])
+  @@map("push_subscriptions")
+}
+
+/// Per-subscription match alert preference (persists across match cycles on permanent match IDs).
+model PushMatchPreference {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  subscriptionId String   @map("subscription_id") @db.Uuid
+  matchId        String   @map("match_id") @db.VarChar(64)
+  enabled        Boolean  @default(true)
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  subscription PushSubscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+  match        Match            @relation(fields: [matchId], references: [id], onDelete: Restrict)
+
+  @@unique([subscriptionId, matchId])
+  @@index([matchId, enabled])
+  @@map("push_match_preferences")
+}
+
+/// Durable wicket Web Push job enqueued atomically with valid wicket deliveries.
+/// Decoupled completely from AI provider quotas; fenced via workerId + fencingEpoch + leaseUntil.
+model PushNotificationJob {
+  id             String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  matchId        String        @map("match_id") @db.VarChar(64)
+  matchCycleId   String        @map("match_cycle_id") @db.Uuid
+  ballDeliveryId String        @unique @map("ball_delivery_id") @db.Uuid
+  seq            BigInt
+  dedupeKey      String        @unique @map("dedupe_key") @db.VarChar(128)
+  payload        Json          @db.JsonB
+  status         PushJobStatus @default(PENDING)
+  attempts       Int           @default(0) @db.SmallInt
+  maxAttempts    Int           @default(3) @map("max_attempts") @db.SmallInt
+  runAfter       DateTime      @default(now()) @map("run_after") @db.Timestamptz(6)
+  expiresAt      DateTime      @map("expires_at") @db.Timestamptz(6)
+  workerId       String?       @map("worker_id") @db.VarChar(64)
+  fencingEpoch   BigInt        @default(0) @map("fencing_epoch")
+  leaseUntil     DateTime?     @map("lease_until") @db.Timestamptz(6)
+  lastError      String?       @map("last_error")
+  createdAt      DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  completedAt    DateTime?     @map("completed_at") @db.Timestamptz(6)
+
+  match        Match                      @relation(fields: [matchId], references: [id], onDelete: Restrict)
+  matchCycle   MatchCycle                 @relation(fields: [matchCycleId, matchId], references: [id, matchId], onDelete: Restrict)
+  ballDelivery BallDelivery               @relation(fields: [ballDeliveryId, matchId, seq], references: [id, matchId, seq], onDelete: Restrict)
+  deliveries   PushNotificationDelivery[]
+
+  @@unique([ballDeliveryId, matchId, seq])
+  @@index([status, runAfter])
+  @@map("push_notification_jobs")
+}
+
+/// Per-subscription delivery tracking preventing duplicate sends per (wicket job, subscription).
+model PushNotificationDelivery {
+  id             String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  jobId          String             @map("job_id") @db.Uuid
+  subscriptionId String             @map("subscription_id") @db.Uuid
+  status         PushDeliveryStatus @default(PENDING)
+  attempts       Int                @default(0) @db.SmallInt
+  statusCode     Int?               @map("status_code") @db.SmallInt
+  nextRetryAt    DateTime?          @map("next_retry_at") @db.Timestamptz(6)
+  lastError      String?            @map("last_error") @db.VarChar(200)
+  attemptedAt    DateTime?          @map("attempted_at") @db.Timestamptz(6)
+  acceptedAt     DateTime?          @map("accepted_at") @db.Timestamptz(6)
+
+  job          PushNotificationJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  subscription PushSubscription    @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+
+  @@unique([jobId, subscriptionId])
+  @@index([jobId, status])
+  @@index([subscriptionId, status])
+  @@map("push_notification_deliveries")
 }

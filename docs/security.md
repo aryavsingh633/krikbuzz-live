@@ -80,3 +80,11 @@
   3. Close active WS connections cleanly (`code 1001 Going Away`).
   4. Disconnect Prisma pool and exit `0` within 10s timeout.
 - **Restart recovery:** simulator rebuilds match state from PostgreSQL; AI worker reclaims any `PROCESSING` job with `lease_until < NOW()`; clients reconnect with `since=<lastSeq>` and lose zero balls.
+
+---
+
+## 9. Web Push Security & SSRF Protections (Phase 13.1 — B1)
+- **Outbound SSRF defense:** `validatePushEndpoint()` requires HTTPS only, rejects embedded credentials, non-443 ports, raw IP literals (loopback/private/link-local/metadata), and `localhost`/`.internal` hostnames, and matches strictly against an explicit browser push-provider allowlist (`fcm.googleapis.com`, `android.googleapis.com`, `updates.push.services.mozilla.com`, `web.push.apple.com`, `*.push.apple.com`, `*.notify.windows.com`, `*.push.services.mozilla.com`). Re-checked immediately before every `webpush.sendNotification()` call.
+- **Ownership & secret hygiene:** Push endpoints are uniquely bound to one user (`409 ENDPOINT_ALREADY_OWNED` blocks silent reassignment across account switches). API list/register responses return only `endpointOrigin` (never the secret endpoint path, `p256dh`, or `auth` keys). `VAPID_PRIVATE_KEY` stays strictly server-side and is never exposed via `VITE_*` or `/api/push/config`.
+- **Service worker safety (`frontend/public/sw.js`):** Never caches authenticated API responses, JWTs, or private user data. Strictly validates push payloads and restricts click navigation to same-origin `/matches/<id>` paths.
+- **Delivery guarantee honesty:** External push providers cannot guarantee exactly-once delivery across ambiguous network timeouts; stable notification `tag` values (`wicket:<matchId>:c<cycle>:s<seq>`) and persistent `push_notification_deliveries` tracking minimize duplicates. Provider acceptance (`HTTP 201`) does not guarantee device display when browser/OS background notifications are disabled.

@@ -16,7 +16,8 @@
     "prisma:generate": "prisma generate",
     "prisma:migrate:deploy": "prisma migrate deploy",
     "prisma:migrate:status": "prisma migrate status",
-    "admin:init": "tsx src/scripts/init-admin.ts"
+    "admin:init": "tsx src/scripts/init-admin.ts",
+    "push:vapid": "tsx src/scripts/generate-vapid.ts"
   },
   "dependencies": {
     "@prisma/adapter-pg": "7.10.1",
@@ -26,6 +27,7 @@
     "jsonwebtoken": "^9.0.3",
     "pg": "^8.23.1",
     "redis": "^6.4.0",
+    "web-push": "^4.0.0",
     "ws": "^8.23.4"
   },
   "devDependencies": {
@@ -35,6 +37,7 @@
     "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^22.20.8",
     "@types/pg": "^8.23.1",
+    "@types/web-push": "^3.6.4",
     "@types/ws": "^8.18.2",
     "eslint": "^10.17.0",
     "prisma": "7.10.1",

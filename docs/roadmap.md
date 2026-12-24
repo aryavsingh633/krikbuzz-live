@@ -120,9 +120,9 @@
 
 ### Phase 13 — Bonus Features (B1, B2, B3)
 - **Objective:** Add Wicket Web Push, Offline Scorecard PWA, and Voice Ask the Match.
-- **Milestones:** Service Worker + Web App Manifest + IndexedDB snapshot cache + VAPID Web Push subscription + Web Speech API input button.
-- **Acceptance Criteria:** Offline scorecard loads last cached match; voice transcribes into Ask the Match (with clean unsupported fallback); wicket push notifies subscribed browser.
-- **Verification:** Manual browser & offline tests.
+- **Status:**
+  - **B1 (Phase 13.1 — Implemented, pending commit):** `web-push`, VAPID generator script, forward-only migration `20261224142000_add_web_push_wicket_notifications`, SSRF-hardened `/api/push/*` API, atomic wicket job enqueue, fenced `PushNotificationWorker`, native `frontend/public/sw.js` (designed for B2 extension), accessible `WicketAlertControl` & `PushSubscriptionsCard` UI.
+  - **B2 & B3:** Pending (not started).
 
 ### Phase 14 — Final Audit, Documentation & Submission
 - **Objective:** Final cleanup, verify zero secrets/junk committed, polish README + demo credentials + architecture notes, and prepare competition submission.

@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import { AuthApiError, fetchMeRequest, loginRequest, signupRequest } from '../api/auth';
+import { cleanupPushSubscriptionOnLogout } from '../api/push';
 import type { AuthResponse, LoginPayload, PublicUser, SignupPayload } from '../types/auth';
 
 export interface AuthState {
@@ -63,6 +64,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const sessionGenerationRef = useRef(0);
   const activeRequestRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef(true);
+  const tokenRef = useRef<string | null>(null);
+  tokenRef.current = state.token;
 
   useEffect(() => {
     // React StrictMode mounts/unmounts/remounts in dev; explicitly reset flag on mount.
@@ -84,6 +87,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const logout = useCallback(() => {
+    // Clean up browser push registration ONLY on explicit Sign Out (never on page refresh/unmount)
+    // so account switching on the same browser does not hit 409 ENDPOINT_ALREADY_OWNED.
+    const outgoingToken = tokenRef.current;
+    void cleanupPushSubscriptionOnLogout(outgoingToken);
+
     // Bump generation & abort in-flight requests so a pending login cannot restore the session.
     sessionGenerationRef.current += 1;
     activeRequestRef.current?.abort();
