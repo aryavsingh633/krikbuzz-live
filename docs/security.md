@@ -98,3 +98,12 @@
 - **Monotonic snapshot protection:** Older delayed responses (`cycleNumber` or `lastSeq` below cached state) cannot overwrite newer persisted scorecards.
 - **Safe cache lifecycle & isolation:** `activate` deletes only obsolete `krikbuzz-shell-*` and superseded `krikbuzz-scorecards-*` caches; unrelated caches and active B1 push subscriptions are never cleared. JWTs remain strictly in React memory (never persisted in Cache Storage, `localStorage`, or `sessionStorage`).
 - **HTTPS requirement:** Production installation, Service Workers, and Web Push require HTTPS secure contexts (`localhost` is treated as secure for local development only).
+
+---
+
+## 11. Voice Input & Text-to-Speech Privacy (Phase 13.3 — B3)
+- **Explicit permission & visible state:** Microphone recognition never starts automatically on page load — only after an explicit click on the Voice button. Active sessions display a visible `Listening` indicator (text + pulsing dot) plus **Stop Listening** and **Cancel** controls.
+- **No audio upload or storage:** Raw microphone audio is never recorded, uploaded, stored, or logged by the Krikbuzz backend. Only the user-confirmed text question is sent to `POST /api/matches/:id/ask`.
+- **Browser-vendor speech processing disclosure:** Built-in browser speech recognition may send audio to the browser vendor's speech service (e.g. Google/Apple). This limitation is disclosed directly in the Ask UI.
+- **Safe rendering & offline isolation:** Transcripts and answers render strictly as plain React text (zero `dangerouslySetInnerHTML`). Neither audio nor voice transcripts are cached in Service Worker Cache Storage or queued offline.
+- **Permission denial & rate-limit preservation:** `not-allowed` / `service-not-allowed` set a clear error state without retry loops. Voice-originated questions cannot bypass `MAX_ASK_QUESTION_LENGTH` (300 chars), rate limits, or AI quota controls.

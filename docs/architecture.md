@@ -283,3 +283,11 @@ Because Redis is not introduced until G1, single-leader coordination uses Postgr
   - `krikbuzz-scorecards-v1` — validated public `GET /api/matches` and `GET /api/matches/:id/scorecard` responses with `X-Krikbuzz-Synced-At` and `X-Krikbuzz-Cache-Source` headers, bounded to 10 cached match scorecards (LRU/oldest eviction).
   - On `activate`, only obsolete `krikbuzz-shell-*` and superseded `krikbuzz-scorecards-*` caches are removed; compatible scorecards and unrelated caches stay intact.
 - **Install & offline UX:** `InstallAppButton` surfaces `beforeinstallprompt` strictly on explicit user click (plus manual iOS Safari guidance) and hides in standalone mode. `useOnlineStatus` + `useMatchStream` + `ScorecardPanel` distinguish `network-offline`, `backend-unavailable`, `ws-disconnected`, `reconnecting`, and `online-live` states, disable network-dependent mutations cleanly with zero background queuing, and display explicit saved-snapshot timestamps without claiming cached data is live.
+
+---
+
+## 9. Voice-Based Ask the Match (Phase 13.3 — B3)
+- **Zero-dependency browser-native architecture:** Uses `SpeechRecognition` / `webkitSpeechRecognition` via `useSpeechRecognition` + `SpeechRecognitionController` and `window.speechSynthesis` / `SpeechSynthesisUtterance` via `useSpeechSynthesis` + `SpeechSynthesisController`. No external STT/TTS APIs, Whisper, audio libraries, or new backend endpoints.
+- **Single-session lifecycle:** `SpeechRecognitionController` enforces one active session at a time, monotonic `sessionId` fencing to discard late events after cancellation/unmount, index-based final-transcript deduplication, a bounded 30-second timeout, and zero auto-restart.
+- **Explicit confirmation & Ask API reuse:** Completed transcripts populate the editable input in `AskMatchPanel.tsx` and never auto-submit. Confirmed text uses the exact existing `POST /api/matches/:id/ask` pipeline (same grounding, rate limits, and durable AI quota ledger).
+- **Mutually exclusive echo protection:** Starting voice input cancels any active TTS playback, and starting answer playback cancels active recognition. Playback stops and recognition cancels automatically on unmount, Ask tab switch (`active === false`), match change, logout, or going offline.

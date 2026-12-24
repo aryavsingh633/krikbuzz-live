@@ -156,6 +156,72 @@ export function classifyConnectivity(
   return hasMatchData ? 'ws-disconnected' : 'backend-unavailable';
 }
 
+export type AskAvailabilityReason =
+  | 'available'
+  | 'browser-offline'
+  | 'backend-unavailable'
+  | 'ws-disconnected-http-ok';
+
+export interface AskAvailability {
+  canUseVoice: boolean;
+  canSubmitAsk: boolean;
+  reason: AskAvailabilityReason;
+  message: string | null;
+}
+
+/**
+ * Determines whether Voice input and Ask submission should be enabled:
+ * - Disables both when the browser is offline (`!isOnline` or `streamStatus === 'offline'`).
+ * - Disables both when HTTP backend data is unavailable (`isFromCache === true` or
+ *   `streamStatus === 'error'` without a live snapshot).
+ * - Keeps Ask & Voice usable when ONLY WebSocket connectivity dropped/is reconnecting while
+ *   the HTTP backend remains reachable.
+ */
+export function getAskAvailability(params: {
+  isOnline: boolean;
+  streamStatus?: 'connecting' | 'live' | 'reconnecting' | 'offline' | 'error';
+  isFromCache?: boolean;
+  hasMatchData?: boolean;
+}): AskAvailability {
+  const { isOnline, streamStatus, isFromCache = false, hasMatchData = true } = params;
+
+  if (!isOnline || streamStatus === 'offline') {
+    return {
+      canUseVoice: false,
+      canSubmitAsk: false,
+      reason: 'browser-offline',
+      message: 'You are offline. Voice input and Ask the Match are disabled until you reconnect.',
+    };
+  }
+
+  if (isFromCache || (streamStatus === 'error' && !hasMatchData)) {
+    return {
+      canUseVoice: false,
+      canSubmitAsk: false,
+      reason: 'backend-unavailable',
+      message:
+        'Backend unavailable. Voice input and Ask the Match are disabled until the server reconnects.',
+    };
+  }
+
+  if (streamStatus === 'error' || streamStatus === 'reconnecting') {
+    return {
+      canUseVoice: true,
+      canSubmitAsk: true,
+      reason: 'ws-disconnected-http-ok',
+      message:
+        'Live stream is reconnecting, but Ask the Match can still query the backend over HTTP.',
+    };
+  }
+
+  return {
+    canUseVoice: true,
+    canSubmitAsk: true,
+    reason: 'available',
+    message: null,
+  };
+}
+
 export function formatSyncedAt(iso: string | null | undefined): string {
   if (!iso) return 'Unknown time';
   const date = new Date(iso);

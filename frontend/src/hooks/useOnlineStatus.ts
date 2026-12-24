@@ -1,25 +1,36 @@
-import { useEffect, useState } from 'react';
+import { useSyncExternalStore } from 'react';
+
+function subscribeOnlineStatus(onStoreChange: () => void): () => void {
+  if (typeof window === 'undefined') return () => undefined;
+  window.addEventListener('online', onStoreChange);
+  window.addEventListener('offline', onStoreChange);
+  return () => {
+    window.removeEventListener('online', onStoreChange);
+    window.removeEventListener('offline', onStoreChange);
+  };
+}
+
+function getOnlineSnapshot(): boolean {
+  // Treat missing `navigator.onLine` (e.g. Node 22 SSR) as online, but strictly honor `false`.
+  return typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+}
+
+function getServerOnlineSnapshot(): boolean {
+  return true;
+}
 
 /**
- * Tracks browser connectivity via `navigator.onLine` plus `online` / `offline` events.
- * Note: `onLine === true` only confirms a local network interface; backend availability
- * and WebSocket liveliness are tracked separately by `useMatchStream`.
+ * Tracks browser connectivity synchronously via React's `useSyncExternalStore` over
+ * `navigator.onLine` + `window` `online`/`offline` events (prevents missed events between
+ * render and `useEffect`, and stays SSR-safe).
+ *
+ * Note: `true` only indicates a local network interface; backend HTTP availability is
+ * evaluated separately via `getAskAvailability()` using `useMatchStream` state.
  */
 export function useOnlineStatus(): boolean {
-  const [isOnline, setIsOnline] = useState<boolean>(() =>
-    typeof navigator === 'undefined' ? true : navigator.onLine,
+  return useSyncExternalStore(
+    subscribeOnlineStatus,
+    getOnlineSnapshot,
+    getServerOnlineSnapshot,
   );
-
-  useEffect(() => {
-    const handleOnline = () => setIsOnline(true);
-    const handleOffline = () => setIsOnline(false);
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
-    return () => {
-      window.removeEventListener('online', handleOnline);
-      window.removeEventListener('offline', handleOffline);
-    };
-  }, []);
-
-  return isOnline;
 }

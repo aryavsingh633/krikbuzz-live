@@ -327,7 +327,13 @@ export function LiveMatchPage() {
             aria-labelledby="match-tab-ask"
             hidden={activeTab !== 'ask'}
           >
-            <AskMatchPanel matchId={match.id} />
+            <AskMatchPanel
+              matchId={match.id}
+              active={activeTab === 'ask'}
+              streamStatus={status}
+              isFromCache={isFromCache}
+              hasMatchData={Boolean(match)}
+            />
           </div>
         </div>
       )}

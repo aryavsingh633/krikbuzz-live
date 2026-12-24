@@ -173,7 +173,12 @@ Latency is measured from post-commit `onDeliveryCommitted` timestamp to parsed `
 | M6 | Live ball unaffected when AI delayed 5s; 0 unverified numbers pass Ask the Match validator |
 | M7 | `tsc --noEmit` + build + `vitest run` all green; manual mobile/a11y checklist signed off |
 | B2 | `frontend/src/lib/pwa.test.ts` passes: manifest & PNG dimensions valid, SW allowlist/private exclusions enforced, `Authorization` bypass, stale snapshot rejection, bounded cache eviction (max 10), offline fallback & `OFFLINE_NO_CACHE` 503, dev 404 precache skip, upgrade pruning preserves unrelated caches, and B1 push payload validation intact |
+| B3 | `frontend/src/lib/speech.test.ts` passes: standard `SpeechRecognition` / `webkitSpeechRecognition` fallback / unsupported detection, error mappings, final-index deduplication, stale cancelled event ignoring, 30s timeout without auto-restart, StrictMode dispose cleanup, `voiceschanged` & single active utterance, echo-feedback guard, single `POST /api/matches/:id/ask`, and `AskMatchPanel` fallback SSR render |
 
 ### B2 Manual Browser Verification Limitations
 - Automated Vitest tests validate manifest structure, PNG IHDR dimensions, Vite precache compatibility, pure routing/freshness helpers, and `node:vm` execution of `frontend/public/sw.js`.
 - Real Chrome/mobile install prompts (`beforeinstallprompt`), DevTools **Offline** checkbox reloads, standalone window launch, iOS Safari **Add to Home Screen**, and live HTTPS testing must be executed manually in a real browser environment (and over HTTPS in production).
+
+### B3 Manual Browser Verification Limitations
+- Automated Vitest tests use mocked native `SpeechRecognition` and `speechSynthesis` APIs without triggering real microphones, speakers, or live AI calls.
+- Real microphone permission prompts, acoustic accuracy, speaker audio output, mobile browser behavior, and installed-PWA voice usage must be verified manually on physical hardware over `localhost` or HTTPS.
