@@ -207,11 +207,13 @@ describe('Phase 8 AI commentary queue, worker fencing, WS recovery & grounded As
       workerId: 'worker-A',
       batchSize: 1,
       leaseMs: 5_000,
+      matchId,
     });
     const claimB = await claimPendingCommentaryJobs(db.prisma, {
       workerId: 'worker-B',
       batchSize: 1,
       leaseMs: 5_000,
+      matchId,
     });
     expect(claimA).toHaveLength(1);
     expect(claimB).toHaveLength(1);
@@ -225,6 +227,7 @@ describe('Phase 8 AI commentary queue, worker fencing, WS recovery & grounded As
       workerId: 'worker-C',
       batchSize: 1,
       leaseMs: 5_000,
+      matchId,
     });
     expect(reclaimed).toHaveLength(1);
     expect(reclaimed[0]!.id).toBe(claimA[0]!.id);
@@ -311,6 +314,7 @@ describe('Phase 8 AI commentary queue, worker fencing, WS recovery & grounded As
           batchWaitMs: 500,
           maxConcurrent: 1,
           leaseMs: 5_000,
+          matchId,
         },
         (ev: CommentaryBroadcastEvent) => wsHub.broadcastCommentary(ev),
       );
@@ -473,6 +477,7 @@ describe('Phase 8 AI commentary queue, worker fencing, WS recovery & grounded As
         batchWaitMs: 500,
         maxConcurrent: 1,
         leaseMs: 5_000,
+        matchId,
       },
     );
 

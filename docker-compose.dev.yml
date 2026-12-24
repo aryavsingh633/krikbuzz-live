@@ -1,6 +1,6 @@
-# Krikbuzz Live — Local Development PostgreSQL Only
-# Uses a project-specific service/container/volume name and binds strictly to localhost.
-# Port defaults to 5434 to avoid conflicting with existing PostgreSQL services (e.g. 5433).
+# Krikbuzz Live — Local Development PostgreSQL & Redis
+# Uses project-specific service/container/volume names and binds strictly to localhost.
+# PostgreSQL defaults to 5434 (avoids 5433); Redis defaults to 6379 (avoids 6380).
 
 name: krikbuzz-live-dev
 
@@ -24,6 +24,25 @@ services:
       timeout: 5s
       retries: 10
       start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    container_name: krikbuzz-redis
+    restart: unless-stopped
+    # Transient Pub/Sub & distributed rate-limit coordination only (not authoritative cricket DB).
+    # noeviction ensures active rate-limit keys are NEVER silently evicted under memory pressure;
+    # rate-limit keys carry explicit PEXPIRE TTLs and security-sensitive endpoints fail closed (503)
+    # if Redis returns OOM or becomes unreachable.
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+    ports:
+      # Bind only to loopback so Redis is never exposed to the public network.
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
 
 volumes:
   krikbuzz_pg_data:

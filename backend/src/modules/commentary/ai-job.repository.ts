@@ -77,22 +77,25 @@ export async function enqueueCommentaryJobInTx(
  */
 export async function claimPendingCommentaryJobs(
   prisma: PrismaClient,
-  options: { workerId: string; batchSize: number; leaseMs: number },
+  options: { workerId: string; batchSize: number; leaseMs: number; matchId?: string },
 ): Promise<ClaimedCommentaryJob[]> {
   return prisma.$transaction(async (tx) => {
-    const firstCandidates = await tx.$queryRaw<Array<{ match_id: string | null }>>`
-      SELECT payload->>'matchId' AS match_id
-      FROM ai_jobs
-      WHERE job_type = 'COMMENTARY'
-        AND (
-          (status = 'PENDING' AND run_after <= clock_timestamp())
-          OR (status = 'PROCESSING' AND lease_until < clock_timestamp())
-        )
-      ORDER BY created_at ASC
-      LIMIT 1
-      FOR UPDATE SKIP LOCKED
-    `;
-    const targetMatchId = firstCandidates[0]?.match_id;
+    let targetMatchId = options.matchId ?? null;
+    if (!targetMatchId) {
+      const firstCandidates = await tx.$queryRaw<Array<{ match_id: string | null }>>`
+        SELECT payload->>'matchId' AS match_id
+        FROM ai_jobs
+        WHERE job_type = 'COMMENTARY'
+          AND (
+            (status = 'PENDING' AND run_after <= clock_timestamp())
+            OR (status = 'PROCESSING' AND lease_until < clock_timestamp())
+          )
+        ORDER BY created_at ASC
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED
+      `;
+      targetMatchId = firstCandidates[0]?.match_id ?? null;
+    }
     if (!targetMatchId) return [];
 
     const rows = await tx.$queryRaw<RawClaimedJobRow[]>`

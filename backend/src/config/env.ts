@@ -62,6 +62,12 @@ export interface AppEnv {
   aiAskMaxConcurrentGlobal: number;
   aiAskMaxConcurrentPerIp: number;
   aiAskRateLimitPerIpPerMinute: number;
+  redisEnabled: boolean;
+  redisUrl: string;
+  redisKeyPrefix: string;
+  redisConnectTimeoutMs: number;
+  redisReconnectMaxDelayMs: number;
+  redisRateLimitFailOpen: boolean;
 }
 
 const VALID_NODE_ENVS: ReadonlySet<string> = new Set([
@@ -580,6 +586,53 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     errors,
   );
 
+  // Distributed multi-instance Redis configuration (G1).
+  const rawRedisEnabled = (raw.REDIS_ENABLED ?? 'false').trim().toLowerCase();
+  if (rawRedisEnabled !== 'true' && rawRedisEnabled !== 'false') {
+    errors.push(`REDIS_ENABLED must be "true" or "false" (received "${raw.REDIS_ENABLED}")`);
+  }
+  const redisEnabled = rawRedisEnabled === 'true';
+  const redisUrl = (raw.REDIS_URL ?? 'redis://127.0.0.1:6379').trim();
+  if (redisEnabled) {
+    try {
+      const parsed = new URL(redisUrl);
+      if (parsed.protocol !== 'redis:' && parsed.protocol !== 'rediss:') {
+        errors.push('REDIS_URL must use redis:// or rediss:// protocol');
+      }
+    } catch {
+      errors.push('REDIS_URL must be a valid URL when REDIS_ENABLED=true');
+    }
+  }
+  const redisKeyPrefix = (raw.REDIS_KEY_PREFIX ?? `krikbuzz:${rawNodeEnv}`).trim() || `krikbuzz:${rawNodeEnv}`;
+  const redisConnectTimeoutMs = parsePositiveInt(
+    raw.REDIS_CONNECT_TIMEOUT_MS,
+    5_000,
+    'REDIS_CONNECT_TIMEOUT_MS',
+    500,
+    30_000,
+    errors,
+  );
+  const redisReconnectMaxDelayMs = parsePositiveInt(
+    raw.REDIS_RECONNECT_MAX_DELAY_MS,
+    5_000,
+    'REDIS_RECONNECT_MAX_DELAY_MS',
+    200,
+    60_000,
+    errors,
+  );
+  const rawFailOpen = (raw.REDIS_RATE_LIMIT_FAIL_OPEN ?? 'false').trim().toLowerCase();
+  if (rawFailOpen !== 'true' && rawFailOpen !== 'false') {
+    errors.push(
+      `REDIS_RATE_LIMIT_FAIL_OPEN must be "true" or "false" (received "${raw.REDIS_RATE_LIMIT_FAIL_OPEN}")`,
+    );
+  }
+  const redisRateLimitFailOpen = rawFailOpen === 'true';
+  if (rawNodeEnv === 'production' && redisEnabled && redisRateLimitFailOpen) {
+    errors.push(
+      'REDIS_RATE_LIMIT_FAIL_OPEN=true is disallowed in production (distributed rate limits must fail closed)',
+    );
+  }
+
   if (errors.length > 0) {
     throw new Error(`Invalid environment configuration:\n- ${errors.join('\n- ')}`);
   }
@@ -646,5 +699,11 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     aiAskMaxConcurrentGlobal,
     aiAskMaxConcurrentPerIp,
     aiAskRateLimitPerIpPerMinute,
+    redisEnabled,
+    redisUrl,
+    redisKeyPrefix,
+    redisConnectTimeoutMs,
+    redisReconnectMaxDelayMs,
+    redisRateLimitFailOpen,
   };
 }

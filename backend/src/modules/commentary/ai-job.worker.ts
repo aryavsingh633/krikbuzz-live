@@ -19,6 +19,7 @@ export interface CommentaryWorkerConfig {
   maxConcurrent: number;
   leaseMs: number;
   workerId?: string;
+  matchId?: string;
 }
 
 export function computeRetryBackoffMs(attempt: number, random: () => number = Math.random): number {
@@ -114,6 +115,7 @@ export class AiCommentaryWorker {
       workerId: this.workerId,
       batchSize: this.config.batchSize,
       leaseMs: this.config.leaseMs,
+      matchId: this.config.matchId,
     });
     if (claimed.length === 0) {
       return { claimed: 0, completed: 0, retried: 0, failed: 0 };

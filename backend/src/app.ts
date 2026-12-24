@@ -38,6 +38,11 @@ import { createMatchesRouter } from './modules/matches/matches.routes.js';
 import { createMatchesService } from './modules/matches/matches.service.js';
 import { createLeaderboardRouter, createLeaderboardService } from './modules/leaderboard/index.js';
 import { createPredictionsRouter, createPredictionsService } from './modules/predictions/index.js';
+import {
+  createDistributedAuthRateLimiter,
+  createRedisRateLimiter,
+  type RedisManager,
+} from './modules/redis/index.js';
 import { DEMO_MATCH_ID, SimulatorService } from './modules/simulator/index.js';
 import { AppError } from './utils/errors.js';
 
@@ -92,6 +97,8 @@ export interface CreateAppOptions {
   chatPostRateLimiter?: ChatRateLimiter;
   chatReadRateLimiter?: ChatRateLimiter;
   askRateLimiter?: ChatRateLimiter;
+  /** Optional distributed Redis manager enabling shared Lua rate limits & readiness checks. */
+  redis?: RedisManager;
   aiBudget?: AiQuotaController;
   chatModerator?: ChatModerator;
   askIntentClassifier?: AskIntentClassifier;
@@ -118,6 +125,35 @@ export function createApp(options: CreateAppOptions = {}) {
     res.status(200).json({ status: 'ok' });
   });
 
+  // Operational readiness endpoint reporting PostgreSQL + distributed Redis transport health.
+  // Returns 503 whenever DB is down OR distributed mode is enabled and Redis is unhealthy.
+  if (options.prisma) {
+    const prismaRef = options.prisma;
+    const redisRef = options.redis;
+    app.get('/api/health/ready', async (_req: Request, res: Response) => {
+      let dbOk: boolean;
+      try {
+        await prismaRef.$queryRaw`SELECT 1`;
+        dbOk = true;
+      } catch {
+        dbOk = false;
+      }
+      const redisStatus = redisRef?.getStatus() ?? {
+        enabled: false,
+        healthy: true,
+        publisherReady: false,
+        subscriberReady: false,
+        lastError: null,
+      };
+      const ready = dbOk && (!redisStatus.enabled || redisStatus.healthy);
+      res.status(ready ? 200 : 503).json({
+        status: ready ? 'ready' : 'degraded',
+        db: dbOk ? 'ok' : 'unavailable',
+        redis: redisStatus.enabled ? (redisStatus.healthy ? 'ok' : 'unavailable') : 'disabled',
+      });
+    });
+  }
+
   if (options.prisma && options.env) {
     const prisma = options.prisma;
     const jwtConfig = {
@@ -134,12 +170,19 @@ export function createApp(options: CreateAppOptions = {}) {
     const authenticate = createAuthenticate(prisma, jwtConfig);
     const rateLimiter =
       options.rateLimiter ??
-      createAuthRateLimiter({
-        windowMs: options.env.authRateLimitWindowMs,
-        maxIpRequests: options.env.authRateLimitMaxIp,
-        maxLoginAccountRequests: options.env.authRateLimitMaxLoginAccount,
-        maxConcurrentAuthOps: options.env.authMaxConcurrentBcrypt,
-      });
+      (options.redis
+        ? createDistributedAuthRateLimiter(options.redis, {
+            windowMs: options.env.authRateLimitWindowMs,
+            maxIpRequests: options.env.authRateLimitMaxIp,
+            maxLoginAccountRequests: options.env.authRateLimitMaxLoginAccount,
+            maxConcurrentAuthOps: options.env.authMaxConcurrentBcrypt,
+          })
+        : createAuthRateLimiter({
+            windowMs: options.env.authRateLimitWindowMs,
+            maxIpRequests: options.env.authRateLimitMaxIp,
+            maxLoginAccountRequests: options.env.authRateLimitMaxLoginAccount,
+            maxConcurrentAuthOps: options.env.authMaxConcurrentBcrypt,
+          }));
 
     app.use(
       '/api/auth',
@@ -169,13 +212,45 @@ export function createApp(options: CreateAppOptions = {}) {
     const leaderboardService = createLeaderboardService(prisma);
     const simulateRateLimiter =
       options.simulateRateLimiter ??
-      createChatRateLimiter({
-        maxRequests: 30,
-        windowMs: 60_000,
-        keyStrategy: 'user',
-        code: 'SIMULATE_RATE_LIMITED',
-        message: 'Too many manual simulation requests. Please wait before trying again.',
-      });
+      (options.redis
+        ? createRedisRateLimiter({
+            redis: options.redis,
+            namespace: 'simulate',
+            maxRequests: 30,
+            windowMs: 60_000,
+            keyStrategy: 'user',
+            code: 'SIMULATE_RATE_LIMITED',
+            message: 'Too many manual simulation requests. Please wait before trying again.',
+          })
+        : createChatRateLimiter({
+            maxRequests: 30,
+            windowMs: 60_000,
+            keyStrategy: 'user',
+            code: 'SIMULATE_RATE_LIMITED',
+            message: 'Too many manual simulation requests. Please wait before trying again.',
+          }));
+    const predSubmitLimiter = options.redis
+      ? createRedisRateLimiter({
+          redis: options.redis,
+          namespace: 'pred-submit',
+          maxRequests: 30,
+          windowMs: 60_000,
+          keyStrategy: 'user',
+          code: 'RATE_LIMIT_EXCEEDED',
+          message: 'Too many prediction submission requests. Please slow down.',
+        })
+      : undefined;
+    const predReadLimiter = options.redis
+      ? createRedisRateLimiter({
+          redis: options.redis,
+          namespace: 'pred-read',
+          maxRequests: 120,
+          windowMs: 60_000,
+          keyStrategy: 'user',
+          code: 'RATE_LIMIT_EXCEEDED',
+          message: 'Too many prediction read requests. Please slow down.',
+        })
+      : undefined;
     app.use(
       '/api/matches',
       createMatchesRouter({
@@ -191,6 +266,8 @@ export function createApp(options: CreateAppOptions = {}) {
         predictionsService,
         authenticate,
         authorizeParticipant: authorize('FAN', 'ADMIN'),
+        submitRateLimit: predSubmitLimiter?.middleware,
+        readRateLimit: predReadLimiter?.middleware,
       }),
     );
     app.use('/api/matches', createLeaderboardRouter(leaderboardService));
@@ -247,16 +324,38 @@ export function createApp(options: CreateAppOptions = {}) {
         maxRequestsPerMinute: aiConfig.moderationMaxRequestsPerMinute,
         budget: aiBudget,
       });
-    const chatPostRateLimiter = options.chatPostRateLimiter ?? createChatRateLimiter();
+    const chatPostRateLimiter =
+      options.chatPostRateLimiter ??
+      (options.redis
+        ? createRedisRateLimiter({
+            redis: options.redis,
+            namespace: 'chat-post',
+            maxRequests: 5,
+            windowMs: 10_000,
+            keyStrategy: 'user',
+            code: 'CHAT_RATE_LIMITED',
+            message: 'Rate limit exceeded: max 5 messages per 10 seconds.',
+          })
+        : createChatRateLimiter());
     const chatReadRateLimiter =
       options.chatReadRateLimiter ??
-      createChatRateLimiter({
-        maxRequests: 120,
-        windowMs: 60_000,
-        keyStrategy: 'ip',
-        code: 'CHAT_READ_RATE_LIMITED',
-        message: 'Too many chat history requests. Please slow down.',
-      });
+      (options.redis
+        ? createRedisRateLimiter({
+            redis: options.redis,
+            namespace: 'chat-read',
+            maxRequests: 120,
+            windowMs: 60_000,
+            keyStrategy: 'ip',
+            code: 'CHAT_READ_RATE_LIMITED',
+            message: 'Too many chat history requests. Please slow down.',
+          })
+        : createChatRateLimiter({
+            maxRequests: 120,
+            windowMs: 60_000,
+            keyStrategy: 'ip',
+            code: 'CHAT_READ_RATE_LIMITED',
+            message: 'Too many chat history requests. Please slow down.',
+          }));
     const chatService = createChatService({
       prisma,
       moderator: chatModerator,
@@ -298,13 +397,23 @@ export function createApp(options: CreateAppOptions = {}) {
     const askService = createAskService(prisma, askClassifier);
     const askRateLimiter =
       options.askRateLimiter ??
-      createChatRateLimiter({
-        maxRequests: options.env.aiAskRateLimitPerIpPerMinute ?? 10,
-        windowMs: 60_000,
-        keyStrategy: 'ip',
-        code: 'ASK_RATE_LIMITED',
-        message: 'Too many Ask the Match questions. Please wait a minute and try again.',
-      });
+      (options.redis
+        ? createRedisRateLimiter({
+            redis: options.redis,
+            namespace: 'ask',
+            maxRequests: options.env.aiAskRateLimitPerIpPerMinute ?? 10,
+            windowMs: 60_000,
+            keyStrategy: 'ip',
+            code: 'ASK_RATE_LIMITED',
+            message: 'Too many Ask the Match questions. Please wait a minute and try again.',
+          })
+        : createChatRateLimiter({
+            maxRequests: options.env.aiAskRateLimitPerIpPerMinute ?? 10,
+            windowMs: 60_000,
+            keyStrategy: 'ip',
+            code: 'ASK_RATE_LIMITED',
+            message: 'Too many Ask the Match questions. Please wait a minute and try again.',
+          }));
     app.use(
       '/api/matches',
       createAskRouter({

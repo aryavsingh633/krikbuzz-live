@@ -15,6 +15,13 @@ import {
   createCommentaryService,
 } from './modules/commentary/index.js';
 import {
+  createDistributedAuthRateLimiter,
+  createRedisManager,
+  createRedisRateLimiter,
+  InProcessEventTransport,
+  RedisEventTransport,
+} from './modules/redis/index.js';
+import {
   DEMO_MATCH_ID,
   ensureMatchInitialized,
   SimulatorScheduler,
@@ -54,27 +61,82 @@ async function main() {
       })
     : null;
 
-  const rateLimiter = createAuthRateLimiter({
-    windowMs: env.authRateLimitWindowMs,
-    maxIpRequests: env.authRateLimitMaxIp,
-    maxLoginAccountRequests: env.authRateLimitMaxLoginAccount,
-    maxConcurrentAuthOps: env.authMaxConcurrentBcrypt,
-  });
-  const chatPostRateLimiter = createChatRateLimiter();
-  const chatReadRateLimiter = createChatRateLimiter({
-    maxRequests: 120,
-    windowMs: 60_000,
-    keyStrategy: 'ip',
-    code: 'CHAT_READ_RATE_LIMITED',
-    message: 'Too many chat history requests. Please slow down.',
-  });
-  const askRateLimiter = createChatRateLimiter({
-    maxRequests: env.aiAskRateLimitPerIpPerMinute,
-    windowMs: 60_000,
-    keyStrategy: 'ip',
-    code: 'ASK_RATE_LIMITED',
-    message: 'Too many Ask the Match questions. Please wait a minute and try again.',
-  });
+  // Optional distributed Redis Pub/Sub & rate limiting (explicitly enabled via REDIS_ENABLED=true).
+  const redisManager = env.redisEnabled
+    ? createRedisManager({
+        enabled: true,
+        url: env.redisUrl,
+        keyPrefix: env.redisKeyPrefix,
+        connectTimeoutMs: env.redisConnectTimeoutMs,
+        reconnectMaxDelayMs: env.redisReconnectMaxDelayMs,
+        rateLimitFailOpen: env.redisRateLimitFailOpen,
+      })
+    : null;
+  if (redisManager) {
+    // Fail fast on startup when distributed mode is enabled and Redis is unreachable.
+    await redisManager.connect();
+  } else {
+    console.log('[redis] Disabled (single-instance local mode)');
+  }
+
+  const rateLimiter = redisManager
+    ? createDistributedAuthRateLimiter(redisManager, {
+        windowMs: env.authRateLimitWindowMs,
+        maxIpRequests: env.authRateLimitMaxIp,
+        maxLoginAccountRequests: env.authRateLimitMaxLoginAccount,
+        maxConcurrentAuthOps: env.authMaxConcurrentBcrypt,
+      })
+    : createAuthRateLimiter({
+        windowMs: env.authRateLimitWindowMs,
+        maxIpRequests: env.authRateLimitMaxIp,
+        maxLoginAccountRequests: env.authRateLimitMaxLoginAccount,
+        maxConcurrentAuthOps: env.authMaxConcurrentBcrypt,
+      });
+  const chatPostRateLimiter = redisManager
+    ? createRedisRateLimiter({
+        redis: redisManager,
+        namespace: 'chat-post',
+        maxRequests: 5,
+        windowMs: 10_000,
+        keyStrategy: 'user',
+        code: 'CHAT_RATE_LIMITED',
+        message: 'Rate limit exceeded: max 5 messages per 10 seconds.',
+      })
+    : createChatRateLimiter();
+  const chatReadRateLimiter = redisManager
+    ? createRedisRateLimiter({
+        redis: redisManager,
+        namespace: 'chat-read',
+        maxRequests: 120,
+        windowMs: 60_000,
+        keyStrategy: 'ip',
+        code: 'CHAT_READ_RATE_LIMITED',
+        message: 'Too many chat history requests. Please slow down.',
+      })
+    : createChatRateLimiter({
+        maxRequests: 120,
+        windowMs: 60_000,
+        keyStrategy: 'ip',
+        code: 'CHAT_READ_RATE_LIMITED',
+        message: 'Too many chat history requests. Please slow down.',
+      });
+  const askRateLimiter = redisManager
+    ? createRedisRateLimiter({
+        redis: redisManager,
+        namespace: 'ask',
+        maxRequests: env.aiAskRateLimitPerIpPerMinute,
+        windowMs: 60_000,
+        keyStrategy: 'ip',
+        code: 'ASK_RATE_LIMITED',
+        message: 'Too many Ask the Match questions. Please wait a minute and try again.',
+      })
+    : createChatRateLimiter({
+        maxRequests: env.aiAskRateLimitPerIpPerMinute,
+        windowMs: 60_000,
+        keyStrategy: 'ip',
+        code: 'ASK_RATE_LIMITED',
+        message: 'Too many Ask the Match questions. Please wait a minute and try again.',
+      });
 
   // Attach native WebSocket server to the same HTTP server (single public origin/port).
   const wsConfig: WsConfig = {
@@ -92,7 +154,10 @@ async function main() {
     maxUrlLength: 2_048,
   };
   const wsDataAccess = createPrismaWsDataAccess(db.prisma);
-  const wsHub = new WebSocketHub(wsDataAccess, wsConfig);
+  const eventTransport = redisManager
+    ? new RedisEventTransport(redisManager)
+    : new InProcessEventTransport();
+  const wsHub = new WebSocketHub(wsDataAccess, wsConfig, eventTransport);
 
   const aiConfig = createAiModerationConfig(env);
   const aiBudget = new DurableAiBudgetManager(db.prisma, {
@@ -153,7 +218,7 @@ async function main() {
       leaseMs: env.aiCommentaryLeaseMs,
     },
     (event) => {
-      wsHub.broadcastCommentary(event);
+      wsHub.publishCommentary(event);
     },
   );
 
@@ -164,16 +229,18 @@ async function main() {
     chatPostRateLimiter,
     chatReadRateLimiter,
     askRateLimiter,
+    redis: redisManager ?? undefined,
     aiBudget,
     getCommentaryStatus: () => commentaryWorker.getStatus(),
     onChatMessageCommitted: (event) => {
-      wsHub.broadcastChatMessage(event);
+      wsHub.publishChatMessage(event);
     },
     demoSimulatorService,
   });
   const server = createServer(app);
 
   await wsHub.attachSimulator(DEMO_MATCH_ID, demoSimulatorService);
+  await wsHub.startTransport();
   wsHub.start();
   const wsServer = attachWebSocketServer(server, wsHub, wsDataAccess, wsConfig);
 
@@ -197,6 +264,9 @@ async function main() {
     }
     await commentaryWorker.stop();
     await wsServer.close();
+    if (redisManager) {
+      await redisManager.close();
+    }
     rateLimiter.close();
     chatPostRateLimiter.close();
     chatReadRateLimiter.close();

@@ -267,11 +267,13 @@ describe('Phase 4 technical audit regression suite (krikbuzz_test)', () => {
     const service = new SimulatorService(db.prisma, matchId);
 
     let slowStarted = false;
+    let slowFinished = false;
     let fastCalls = 0;
 
     const unsubSlow = service.onDeliveryCommitted(async () => {
       slowStarted = true;
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 350));
+      slowFinished = true;
     });
     service.onDeliveryCommitted(async () => {
       throw new Error('async listener rejection must be isolated');
@@ -280,12 +282,10 @@ describe('Phase 4 technical audit regression suite (krikbuzz_test)', () => {
       fastCalls += 1;
     });
 
-    const t0 = Date.now();
     await service.stepDelivery({ random: createSeededRandom(1) });
-    const elapsed = Date.now() - t0;
 
-    // Must return well before the 250ms slow listener completes.
-    expect(elapsed).toBeLessThan(200);
+    // Must return strictly before the async slow listener finishes (deterministic, no CPU-load flake).
+    expect(slowFinished).toBe(false);
     await new Promise((r) => setTimeout(r, 30));
     expect(slowStarted).toBe(true);
     expect(fastCalls).toBe(1);

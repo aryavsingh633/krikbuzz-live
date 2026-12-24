@@ -15,6 +15,12 @@ import {
   type CommentaryBroadcastEvent,
 } from '../commentary/index.js';
 import { fetchBallBatch } from '../matches/matches.service.js';
+import {
+  InProcessEventTransport,
+  type RealtimeEventEnvelope,
+  type RealtimeEventTransport,
+  type TransportMetrics,
+} from '../redis/index.js';
 import type { SimulatorService } from '../simulator/index.js';
 import { MatchPublicationCoordinator } from './websocket.publication.js';
 import { ReplaySemaphore, runClientReplay } from './websocket.replay.js';
@@ -95,11 +101,68 @@ export class WebSocketHub {
   private lastReplayDurationMs: number | null = null;
   private lastBroadcastDurationMs: number | null = null;
 
+  private readonly transport: RealtimeEventTransport;
+
   constructor(
     private readonly dataAccess: WsDataAccess,
     private readonly config: WsConfig,
+    transport?: RealtimeEventTransport,
   ) {
     this.replaySemaphore = new ReplaySemaphore(config.maxConcurrentReplays);
+    this.transport = transport ?? new InProcessEventTransport();
+  }
+
+  getTransportMetrics(): TransportMetrics {
+    return this.transport.getMetrics();
+  }
+
+  /**
+   * Starts the cross-instance event subscription (no-op in local single-instance mode).
+   * Should be awaited before accepting connections when running with Redis Pub/Sub.
+   */
+  async startTransport(): Promise<void> {
+    await this.transport.start((event) => {
+      this.handleRemoteEvent(event);
+    });
+  }
+
+  private handleRemoteEvent(event: RealtimeEventEnvelope): void {
+    if (this.closing) return;
+    switch (event.type) {
+      case 'ball':
+        // Sequence hint only — MatchPublicationCoordinator fetches canonical BallDto from
+        // PostgreSQL, deduplicates repeats, and recovers out-of-order/missed hints.
+        void this.notifyCommittedDelivery(event.matchId, BigInt(event.seq));
+        break;
+      case 'leaderboard.updated':
+        this.broadcastNonBallEvent(event.matchId, {
+          type: 'leaderboard.updated',
+          matchId: event.matchId,
+          cycleNumber: event.cycleNumber,
+          innings: event.innings,
+          over: event.over,
+          status: event.status,
+          settledThroughSeq: event.settledThroughSeq,
+        });
+        break;
+      case 'chat':
+        this.broadcastChatMessage({
+          type: 'chat',
+          matchId: event.matchId,
+          message: event.message,
+        });
+        break;
+      case 'commentary':
+        this.broadcastCommentary({
+          type: 'commentary',
+          matchId: event.matchId,
+          ballSeq: event.ballSeq,
+          text: event.text,
+          model: event.model ?? 'unknown',
+          createdAt: event.createdAt ?? new Date().toISOString(),
+        });
+        break;
+    }
   }
 
   get isClosing(): boolean {
@@ -165,19 +228,28 @@ export class WebSocketHub {
     this.attachedSimulatorMatches.add(matchId);
     await this.ensureCoordinator(matchId);
     const unsub = simulatorService.onDeliveryCommitted((event) => {
+      // Deliver locally immediately, then notify peer instances via Redis Pub/Sub (seq hint only).
+      void this.transport.publish({
+        type: 'ball',
+        matchId,
+        seq: event.seq,
+        publishedAtMs: Date.now(),
+      });
       void this.notifyCommittedDelivery(matchId, BigInt(event.seq)).then(() => {
         // Post-commit invalidation for VOIDED/terminal overs (completed 6th-ball overs are
-        // already emitted by onBroadcast so both immediate and reconciled paths stay in sync).
+        // already emitted by onBroadcast on every instance so both paths stay in sync).
         if (event.settledOver && event.settledOver.status === 'VOIDED') {
-          this.broadcastNonBallEvent(matchId, {
-            type: 'leaderboard.updated',
+          const lbEvent = {
+            type: 'leaderboard.updated' as const,
             matchId,
             cycleNumber: event.cycleNumber,
             innings: event.settledOver.inningsNumber,
             over: event.settledOver.overNumber,
             status: event.settledOver.status,
             settledThroughSeq: event.seq,
-          });
+          };
+          this.broadcastNonBallEvent(matchId, lbEvent);
+          void this.transport.publish(lbEvent);
         }
       });
     });
@@ -220,6 +292,20 @@ export class WebSocketHub {
     if (this.closing) return;
     this.recordSentCommentarySeq(event.matchId, event.ballSeq);
     this.broadcastNonBallEvent(event.matchId, event as unknown as Record<string, unknown>);
+  }
+
+  /** Local broadcast + cross-instance Redis Pub/Sub fan-out for newly persisted commentary. */
+  publishCommentary(event: CommentaryBroadcastEvent): void {
+    if (this.closing) return;
+    this.broadcastCommentary(event);
+    void this.transport.publish({
+      type: 'commentary',
+      matchId: event.matchId,
+      ballSeq: event.ballSeq,
+      text: event.text,
+      model: event.model,
+      createdAt: event.createdAt,
+    });
   }
 
   private recordSentCommentarySeq(matchId: string, ballSeq: number): void {
@@ -316,6 +402,17 @@ export class WebSocketHub {
     if (this.closing) return;
     this.recordSentChatId(event.matchId, event.message.id);
     this.broadcastNonBallEvent(event.matchId, event as unknown as Record<string, unknown>);
+  }
+
+  /** Local broadcast + cross-instance Redis Pub/Sub fan-out for newly approved fan chat. */
+  publishChatMessage(event: ChatBroadcastEvent): void {
+    if (this.closing) return;
+    this.broadcastChatMessage(event);
+    void this.transport.publish({
+      type: 'chat',
+      matchId: event.matchId,
+      message: event.message,
+    });
   }
 
   private recordSentChatId(matchId: string, messageId: string): void {
@@ -879,6 +976,8 @@ export class WebSocketHub {
       unsub();
     }
     this.simulatorUnsubs.length = 0;
+
+    await this.transport.close();
 
     for (const coordinator of this.coordinators.values()) {
       coordinator.close();

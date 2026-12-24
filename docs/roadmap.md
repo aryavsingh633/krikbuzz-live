@@ -14,11 +14,12 @@
 | **7** | Fan Chat & AI Moderation (M5) | Mandatory — **Complete** | 2, 5 | In-memory limiter, OpenRouter `fetch`, WS |
 | **8** | Async AI Commentary & Ask the Match (M6) | Mandatory — **Complete** | 4, 5 | `ai_jobs` (`SKIP LOCKED`), Groq/OpenRouter `fetch` |
 | **9** | Complete Responsive Frontend & Integration (M7) | Mandatory — **Complete** | 2, 5, 6, 7, 8 | React, Vite, React Router DOM, Tailwind, Context API, native `ws` |
-| **10** | Testing, Security & Performance Verification | Mandatory — **Implemented (Pending Review)** | 9 | Vitest, `fetch`, 50–500-client WS load & soak scripts |
-| **11** | AWS EC2 Deployment | Mandatory | 10 | Ubuntu, Docker Compose, Nginx, Let's Encrypt |
-| **12** | Good-to-Have Features (G1, G2) | Optional | 11 | Redis pub/sub, `innings_summaries` |
+| **10** | Testing, Security & Performance Verification | Mandatory — **Complete** | 9 | Vitest, `fetch`, 50–500-client WS load, 30-min soak, `ai_usage_events` |
+| **11** | AWS EC2 Deployment | Mandatory *(postponed until G1–B3 complete)* | 12, 13 | Ubuntu, Docker Compose, Nginx, Let's Encrypt |
+| **12.1** | G1 — Redis Pub/Sub & Horizontal Scaling | Good-to-Have — **Implemented (Pending Review)** | 10 | Redis 7, Pub/Sub, Lua rate limits, multi-instance failover |
+| **12.2** | G2 — Grounded AI Innings Summaries | Good-to-Have | 12.1 | `innings_summaries` |
 | **13** | Bonus Features (B1, B2, B3) | Optional | 12 | Service Worker, IndexedDB, Web Push, Web Speech API |
-| **14** | Final Audit, Docs & Submission | Mandatory | 11 (or 13) | Entire repo |
+| **14** | Final Audit, Docs & Submission | Mandatory | 11 | Entire repo |
 
 ---
 

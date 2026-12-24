@@ -7,6 +7,9 @@ export interface PredictionsRouterDeps {
   authenticate: RequestHandler;
   /** Explicitly permits both FAN and ADMIN accounts (per docs/api-contract.md §1.6). */
   authorizeParticipant: RequestHandler;
+  /** Optional distributed Redis-backed rate limiters injected in multi-instance mode. */
+  submitRateLimit?: RequestHandler;
+  readRateLimit?: RequestHandler;
 }
 
 /**
@@ -61,8 +64,8 @@ export function createPredictionsRouter(deps: PredictionsRouterDeps): Router {
   const router = Router();
   const controller = createPredictionsController(deps.predictionsService);
   // Separate pools: 30 submissions/min vs 120 personal reads/min per authenticated user.
-  const submitLimiter = createPredictionRateLimiter(30, 60_000, 'submission');
-  const readLimiter = createPredictionRateLimiter(120, 60_000, 'read');
+  const submitLimiter = deps.submitRateLimit ?? createPredictionRateLimiter(30, 60_000, 'submission');
+  const readLimiter = deps.readRateLimit ?? createPredictionRateLimiter(120, 60_000, 'read');
 
   router.post(
     '/:id/predictions',
