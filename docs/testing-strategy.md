@@ -172,3 +172,8 @@ Latency is measured from post-commit `onDeliveryCommitted` timestamp to parsed `
 | M5 | 6th chat in 10s = `429`; abusive = `422` (not saved/broadcast); outage = `503` |
 | M6 | Live ball unaffected when AI delayed 5s; 0 unverified numbers pass Ask the Match validator |
 | M7 | `tsc --noEmit` + build + `vitest run` all green; manual mobile/a11y checklist signed off |
+| B2 | `frontend/src/lib/pwa.test.ts` passes: manifest & PNG dimensions valid, SW allowlist/private exclusions enforced, `Authorization` bypass, stale snapshot rejection, bounded cache eviction (max 10), offline fallback & `OFFLINE_NO_CACHE` 503, dev 404 precache skip, upgrade pruning preserves unrelated caches, and B1 push payload validation intact |
+
+### B2 Manual Browser Verification Limitations
+- Automated Vitest tests validate manifest structure, PNG IHDR dimensions, Vite precache compatibility, pure routing/freshness helpers, and `node:vm` execution of `frontend/public/sw.js`.
+- Real Chrome/mobile install prompts (`beforeinstallprompt`), DevTools **Offline** checkbox reloads, standalone window launch, iOS Safari **Add to Home Screen**, and live HTTPS testing must be executed manually in a real browser environment (and over HTTPS in production).

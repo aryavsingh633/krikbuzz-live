@@ -121,8 +121,9 @@
 ### Phase 13 — Bonus Features (B1, B2, B3)
 - **Objective:** Add Wicket Web Push, Offline Scorecard PWA, and Voice Ask the Match.
 - **Status:**
-  - **B1 (Phase 13.1 — Implemented, pending commit):** `web-push`, VAPID generator script, forward-only migration `20261224142000_add_web_push_wicket_notifications`, SSRF-hardened `/api/push/*` API, atomic wicket job enqueue, fenced `PushNotificationWorker`, native `frontend/public/sw.js` (designed for B2 extension), accessible `WicketAlertControl` & `PushSubscriptionsCard` UI.
-  - **B2 & B3:** Pending (not started).
+  - **B1 (Phase 13.1 — Completed, committed `fd39b7b`):** `web-push`, VAPID generator script, forward-only migration `20261224142000_add_web_push_wicket_notifications`, SSRF-hardened `/api/push/*` API, atomic wicket job enqueue, fenced `PushNotificationWorker`, native `frontend/public/sw.js` (extended for B2), accessible `WicketAlertControl` & `PushSubscriptionsCard` UI, verified manually in Chrome.
+  - **B2 (Phase 13.2 — Implemented, pending commit):** Valid `manifest.webmanifest` + `192x192`/`512x512`/`maskable` PNG icons, Vite build-time `precache-manifest.json` plugin (zero Workbox/`vite-plugin-pwa`), extended single `frontend/public/sw.js` with versioned shell/scorecard caches and strict public-only GET allowlist, `InstallAppButton` (`beforeinstallprompt` + iOS fallback), `useOnlineStatus` offline UX & disabled network actions, and `frontend/src/lib/pwa.test.ts` regression suite.
+  - **B3:** Pending (not started).
 
 ### Phase 14 — Final Audit, Documentation & Submission
 - **Objective:** Final cleanup, verify zero secrets/junk committed, polish README + demo credentials + architecture notes, and prepare competition submission.

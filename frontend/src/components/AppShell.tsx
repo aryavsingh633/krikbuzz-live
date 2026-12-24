@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { Link, NavLink, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { CloseIcon, CricketBallIcon, MenuIcon, ShieldIcon, UserIcon } from './Icons';
+import { InstallAppButton } from './InstallAppButton';
 
 export interface AppShellProps {
   children: ReactNode;
@@ -91,6 +92,9 @@ export function AppShell({ children, headerExtra, maxWidth = '7xl' }: AppShellPr
 
           <div className="flex items-center gap-2">
             {headerExtra && <div className="hidden sm:block">{headerExtra}</div>}
+            <div className="hidden md:block">
+              <InstallAppButton />
+            </div>
 
             <nav aria-label="Account" className="hidden items-center gap-2 md:flex">
               {isAuthenticated && user ? (
@@ -167,6 +171,9 @@ export function AppShell({ children, headerExtra, maxWidth = '7xl' }: AppShellPr
               )}
 
               <div className="my-2 border-t border-pitch-800" />
+              <div className="mb-1">
+                <InstallAppButton compact />
+              </div>
 
               {isAuthenticated && user ? (
                 <>

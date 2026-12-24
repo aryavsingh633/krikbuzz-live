@@ -12,6 +12,7 @@ import {
   StatusPill,
 } from '../components/ui';
 import { useAuth } from '../context/AuthContext';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import type { MatchSummary } from '../types/realtime';
 
 /**
@@ -23,6 +24,7 @@ import type { MatchSummary } from '../types/realtime';
  */
 export function AdminPage() {
   const { token, user } = useAuth();
+  const isOnline = useOnlineStatus();
   const [match, setMatch] = useState<MatchSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -68,7 +70,7 @@ export function AdminPage() {
   }, [loadMatch]);
 
   const handleStep = async () => {
-    if (!token || !match || stepping) return;
+    if (!isOnline || !token || !match || stepping) return;
     stepAbortRef.current?.abort();
     const controller = new AbortController();
     stepAbortRef.current = controller;
@@ -198,13 +200,26 @@ export function AdminPage() {
             </p>
 
             <div>
+              {!isOnline && (
+                <p
+                  role="status"
+                  aria-live="polite"
+                  className="mb-3 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
+                >
+                  Admin simulation actions require an active connection and are disabled while offline.
+                </p>
+              )}
               <button
                 type="button"
                 onClick={() => void handleStep()}
-                disabled={!match || stepping}
+                disabled={!isOnline || !match || stepping}
                 className="kb-focus rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
               >
-                {stepping ? 'Simulating delivery…' : 'Simulate Next Delivery'}
+                {!isOnline
+                  ? 'Offline — Disabled'
+                  : stepping
+                    ? 'Simulating delivery…'
+                    : 'Simulate Next Delivery'}
               </button>
             </div>
 

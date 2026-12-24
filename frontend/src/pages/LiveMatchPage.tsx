@@ -22,9 +22,11 @@ import { PredictionPanel } from '../components/PredictionPanel';
 import { ScoreboardHeader } from '../components/ScoreboardHeader';
 import { ScorecardPanel } from '../components/ScorecardPanel';
 import { WicketAlertControl } from '../components/WicketAlertControl';
-import { ConnectionBadge, ErrorBanner, LoadingBlock } from '../components/ui';
+import { ConnectionBadge, EmptyState, ErrorBanner, LoadingBlock } from '../components/ui';
 import { useMatchStream } from '../hooks/useMatchStream';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { getNextTabIndex } from '../lib/match-ui';
+import { classifyConnectivity, formatSyncedAt } from '../lib/pwa';
 import type { ChatStreamEvent, InningsSummaryStreamEvent } from '../types/realtime';
 
 type MatchTabId = 'live' | 'scorecard' | 'predictions' | 'leaderboard' | 'chat' | 'ask';
@@ -74,6 +76,7 @@ export function LiveMatchPage() {
     [],
   );
 
+  const isOnline = useOnlineStatus();
   const {
     status,
     match,
@@ -85,6 +88,8 @@ export function LiveMatchPage() {
     commentarySyncVersion,
     summarySyncVersion,
     applyCatchUpCommentaries,
+    isFromCache,
+    snapshotSyncedAt,
     errorMessage,
     retry,
   } = useMatchStream({
@@ -92,6 +97,8 @@ export function LiveMatchPage() {
     onChatEvent: handleChatEvent,
     onInningsSummaryEvent: handleSummaryEvent,
   });
+
+  const connectivity = classifyConnectivity(isOnline, status, Boolean(match));
 
   const [commentaryMode, setCommentaryMode] = useState<CommentaryStatusMode | null>(null);
   const recentBallsRef = useRef(recentBalls);
@@ -133,7 +140,23 @@ export function LiveMatchPage() {
 
   return (
     <AppShell headerExtra={<ConnectionBadge status={status} />}>
-      {status === 'error' && !match ? (
+      {status === 'offline' && !match ? (
+        <div className="mx-auto my-8 max-w-xl">
+          <EmptyState
+            title="You are offline"
+            description="No saved match snapshot is cached on this device yet. Reconnect once to load the match and store the latest scorecard for offline access."
+            action={
+              <button
+                type="button"
+                onClick={retry}
+                className="kb-focus rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+              >
+                Check connection
+              </button>
+            }
+          />
+        </div>
+      ) : status === 'error' && !match ? (
         <div className="mx-auto my-8 max-w-xl">
           <ErrorBanner
             title="Unable to load match"
@@ -147,10 +170,49 @@ export function LiveMatchPage() {
         </section>
       ) : (
         <div className="space-y-4 sm:space-y-5">
+          {connectivity !== 'online-live' && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200"
+            >
+              <div className="min-w-0">
+                <strong className="font-semibold text-amber-100">
+                  {connectivity === 'network-offline'
+                    ? 'Offline Mode'
+                    : connectivity === 'reconnecting'
+                      ? 'Reconnecting to Live Stream'
+                      : connectivity === 'backend-unavailable'
+                        ? 'Backend Unavailable'
+                        : 'Live Stream Disconnected'}
+                </strong>
+                <span className="ml-2 text-amber-200/90">
+                  {connectivity === 'network-offline'
+                    ? 'You are viewing saved public match data. Live updates, chat, predictions, and AI actions resume when you reconnect.'
+                    : isFromCache
+                      ? 'Showing last saved snapshot while trying to reach the backend.'
+                      : 'Attempting to catch up on missed deliveries automatically.'}
+                  {snapshotSyncedAt ? ` Last synced ${formatSyncedAt(snapshotSyncedAt)}.` : ''}
+                </span>
+              </div>
+              {activeTab !== 'scorecard' && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('scorecard')}
+                  className="kb-focus shrink-0 rounded-lg border border-amber-400/50 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
+                >
+                  Open Saved Scorecard
+                </button>
+              )}
+            </div>
+          )}
+
           <ScoreboardHeader
             match={match}
             status={status}
             lastAppliedSeq={lastAppliedSeq}
+            isFromCache={isFromCache}
+            snapshotSyncedAt={snapshotSyncedAt}
             errorMessage={errorMessage}
             onRetry={retry}
           />
@@ -217,6 +279,7 @@ export function LiveMatchPage() {
               matchId={match.id}
               cycleNumber={match.cycleNumber}
               active={activeTab === 'scorecard'}
+              wsStatus={status}
             />
           </div>
 

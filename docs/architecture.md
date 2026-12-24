@@ -271,3 +271,15 @@ Because Redis is not introduced until G1, single-leader coordination uses Postgr
 - **Frontend safety:** `ChatPanel.tsx` renders plain React text (never `dangerouslySetInnerHTML`), preserves scroll position when loading older messages, counts Unicode code points, shows `Retry-After` countdown on `429`, and never auto-retries `POST` on network failures.
 - Full keyboard navigation: semantic `<button>`, `<nav>`, `<form>`, visible focus rings, `tablist` / `tab` / `tabpanel` ARIA roles for mobile tabs and scorecard views.
 - High-contrast color tokens for wicket (red), boundary 4 (blue), six 6 (emerald/amber), extra (slate) — never rely on color alone (include text badge `W`, `4`, `6`, `Wd`, `Nb`).
+
+---
+
+## 8. Offline PWA Scorecard Architecture (Phase 13.2 — B2)
+- **Single origin-root service worker (`frontend/public/sw.js`):** Extends the existing B1 Web Push service worker without registering a second conflicting worker.
+- **Native Web App Manifest & Icons:** `frontend/public/manifest.webmanifest` (`id: "/"`, `name: "Krikbuzz Live"`, `short_name: "Krikbuzz"`, `start_url: "/matches/demo"`, `scope: "/"`, `display: "standalone"`, `theme_color: "#070d18"`, `background_color: "#070d18"`) with real anti-aliased `192x192`, `512x512`, and maskable `512x512` PNG icons generated with zero external dependencies.
+- **Build-time precache manifest (no Workbox / `vite-plugin-pwa`):** A lightweight Vite build plugin (`apply: 'build'`) in `frontend/vite.config.ts` emits `dist/precache-manifest.json` containing a SHA-256 content-derived version hash and exact hashed asset filenames. During local Vite dev/HMR, missing or non-JSON `/precache-manifest.json` cleanly skips precaching so HMR is never affected.
+- **Cache separation & eviction:**
+  - `krikbuzz-shell-<version>` — app shell, `index.html`, manifest, icons, and immutable hashed `/assets/*` bundles.
+  - `krikbuzz-scorecards-v1` — validated public `GET /api/matches` and `GET /api/matches/:id/scorecard` responses with `X-Krikbuzz-Synced-At` and `X-Krikbuzz-Cache-Source` headers, bounded to 10 cached match scorecards (LRU/oldest eviction).
+  - On `activate`, only obsolete `krikbuzz-shell-*` and superseded `krikbuzz-scorecards-*` caches are removed; compatible scorecards and unrelated caches stay intact.
+- **Install & offline UX:** `InstallAppButton` surfaces `beforeinstallprompt` strictly on explicit user click (plus manual iOS Safari guidance) and hides in standalone mode. `useOnlineStatus` + `useMatchStream` + `ScorecardPanel` distinguish `network-offline`, `backend-unavailable`, `ws-disconnected`, `reconnecting`, and `online-live` states, disable network-dependent mutations cleanly with zero background queuing, and display explicit saved-snapshot timestamps without claiming cached data is live.

@@ -88,3 +88,13 @@
 - **Ownership & secret hygiene:** Push endpoints are uniquely bound to one user (`409 ENDPOINT_ALREADY_OWNED` blocks silent reassignment across account switches). API list/register responses return only `endpointOrigin` (never the secret endpoint path, `p256dh`, or `auth` keys). `VAPID_PRIVATE_KEY` stays strictly server-side and is never exposed via `VITE_*` or `/api/push/config`.
 - **Service worker safety (`frontend/public/sw.js`):** Never caches authenticated API responses, JWTs, or private user data. Strictly validates push payloads and restricts click navigation to same-origin `/matches/<id>` paths.
 - **Delivery guarantee honesty:** External push providers cannot guarantee exactly-once delivery across ambiguous network timeouts; stable notification `tag` values (`wicket:<matchId>:c<cycle>:s<seq>`) and persistent `push_notification_deliveries` tracking minimize duplicates. Provider acceptance (`HTTP 201`) does not guarantee device display when browser/OS background notifications are disabled.
+
+---
+
+## 10. PWA Cache Privacy & Integrity Protections (Phase 13.2 — B2)
+- **Strict GET-only same-origin allowlist:** `frontend/public/sw.js` caches only `GET /api/matches` and `GET /api/matches/:id/scorecard` (no query strings, exact ID regex `/^[A-Za-z0-9_-]{1,64}$/`). All non-GET requests and cross-origin URLs bypass the service worker completely.
+- **Credential & private-route exclusion:** Requests bearing an `Authorization` header are never cached even on allowlisted URLs. `/api/auth/*`, `/api/push/*`, `/predictions*`, `/chat*`, `/ask*`, `/simulate*`, `/leaderboard*`, `/balls*`, `/commentary*`, `/innings-summaries*`, `/ws`, and Vite dev/HMR assets are explicitly excluded from caching.
+- **Response integrity checks:** Only HTTP `200` `application/json` responses passing structural validation (`matchId`, finite `cycleNumber`, finite `lastSeq`, array `innings` / `matches`) are stored; HTML error pages, opaque responses, and malformed payloads are rejected.
+- **Monotonic snapshot protection:** Older delayed responses (`cycleNumber` or `lastSeq` below cached state) cannot overwrite newer persisted scorecards.
+- **Safe cache lifecycle & isolation:** `activate` deletes only obsolete `krikbuzz-shell-*` and superseded `krikbuzz-scorecards-*` caches; unrelated caches and active B1 push subscriptions are never cleared. JWTs remain strictly in React memory (never persisted in Cache Storage, `localStorage`, or `sessionStorage`).
+- **HTTPS requirement:** Production installation, Service Workers, and Web Push require HTTPS secure contexts (`localhost` is treated as secure for local development only).

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { formatSyncedAt } from '../lib/pwa';
 import type { ConnectionStatus, MatchSummary } from '../types/realtime';
 import { ConnectionBadge, StatusPill } from './ui';
 
@@ -6,6 +7,8 @@ export interface ScoreboardHeaderProps {
   match: MatchSummary;
   status: ConnectionStatus;
   lastAppliedSeq: number;
+  isFromCache?: boolean;
+  snapshotSyncedAt?: string | null;
   errorMessage: string | null;
   onRetry: () => void;
 }
@@ -21,6 +24,8 @@ export function ScoreboardHeader({
   match,
   status,
   lastAppliedSeq,
+  isFromCache = false,
+  snapshotSyncedAt = null,
   errorMessage,
   onRetry,
 }: ScoreboardHeaderProps) {
@@ -51,6 +56,12 @@ export function ScoreboardHeader({
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             {match.isSimulated && <StatusPill tone="emerald">Simulated Match</StatusPill>}
+            {(isFromCache || status === 'offline') && (
+              <StatusPill tone="amber">
+                Saved Snapshot
+                {snapshotSyncedAt ? ` · ${formatSyncedAt(snapshotSyncedAt)}` : ''}
+              </StatusPill>
+            )}
             <StatusPill tone="slate">
               T20 · Cycle #{match.cycleNumber}
             </StatusPill>

@@ -4,6 +4,7 @@ import { AuthApiError } from '../api/auth';
 import { AppShell } from '../components/AppShell';
 import { EyeIcon, EyeOffIcon } from '../components/Icons';
 import { useAuth } from '../context/AuthContext';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { getSafeRedirectPath } from '../lib/match-ui';
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -12,6 +13,7 @@ export function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const { login } = useAuth();
+  const isOnline = useOnlineStatus();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -21,7 +23,7 @@ export function LoginPage() {
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (isSubmitting) return;
+    if (isSubmitting || !isOnline) return;
 
     const nextFieldErrors: { email?: string; password?: string } = {};
     const trimmedEmail = email.trim();
@@ -62,6 +64,16 @@ export function LoginPage() {
             refreshing the page requires signing in again.
           </p>
         </div>
+
+        {!isOnline && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mb-4 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200"
+          >
+            You are offline. Reconnect to the internet to sign in.
+          </div>
+        )}
 
         {error && (
           <div
@@ -142,10 +154,10 @@ export function LoginPage() {
 
           <button
             type="submit"
-            disabled={isSubmitting}
+            disabled={isSubmitting || !isOnline}
             className="kb-focus w-full rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
           >
-            {isSubmitting ? 'Signing in…' : 'Sign in'}
+            {!isOnline ? 'Offline — Reconnect to sign in' : isSubmitting ? 'Signing in…' : 'Sign in'}
           </button>
         </form>
 

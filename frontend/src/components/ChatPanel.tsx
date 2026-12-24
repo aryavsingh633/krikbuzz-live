@@ -8,6 +8,7 @@ import {
   postChatMessageRequest,
 } from '../api/chat';
 import { useAuth } from '../context/AuthContext';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import {
   computeSnapshotRetryPlan,
   DEFAULT_CHAT_FEED_LIMIT,
@@ -45,6 +46,7 @@ function formatChatTimestamp(iso: string): string {
  */
 export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPanelProps) {
   const { token, isAuthenticated } = useAuth();
+  const isOnline = useOnlineStatus();
   const [messages, setMessages] = useState<ChatMessageDto[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [nextBeforeCursor, setNextBeforeCursor] = useState<string | null>(null);
@@ -373,7 +375,7 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
   };
 
   const submitMessage = async () => {
-    if (!isAuthenticated || !token || submitting || retryAfterSec > 0) return;
+    if (!isOnline || !isAuthenticated || !token || submitting || retryAfterSec > 0) return;
 
     const trimmed = draft.trim();
     const len = countCodePoints(trimmed);
@@ -584,6 +586,16 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
         </div>
       )}
 
+      {!isOnline && (
+        <p
+          role="status"
+          aria-live="polite"
+          className="mt-3 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
+        >
+          Fan chat is disabled while offline. Messages are not queued in the background.
+        </p>
+      )}
+
       {!isAuthenticated ? (
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/60 p-3.5">
           <p className="text-sm text-slate-300">Sign in to join the live fan chat.</p>
@@ -605,8 +617,12 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={handleKeyDown}
             rows={2}
-            disabled={submitting}
-            placeholder="Share your cricket take (Press Enter to send)…"
+            disabled={submitting || !isOnline}
+            placeholder={
+              !isOnline
+                ? 'Offline — reconnect to send chat messages'
+                : 'Share your cricket take (Press Enter to send)…'
+            }
             aria-describedby="fan-chat-counter fan-chat-status"
             className="w-full resize-none rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none disabled:opacity-60"
           />
@@ -625,6 +641,7 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
             <button
               type="submit"
               disabled={
+                !isOnline ||
                 submitting ||
                 retryAfterSec > 0 ||
                 codePoints === 0 ||
@@ -632,11 +649,13 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
               }
               className="rounded-lg bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
             >
-              {submitting
-                ? 'Checking & sending…'
-                : retryAfterSec > 0
-                  ? `Wait ${retryAfterSec}s`
-                  : 'Send'}
+              {!isOnline
+                ? 'Offline'
+                : submitting
+                  ? 'Checking & sending…'
+                  : retryAfterSec > 0
+                    ? `Wait ${retryAfterSec}s`
+                    : 'Send'}
             </button>
           </div>
 

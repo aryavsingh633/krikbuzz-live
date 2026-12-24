@@ -12,6 +12,7 @@ import {
   urlBase64ToUint8Array,
 } from '../api/push';
 import { useAuth } from '../context/AuthContext';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { StatusPill } from './ui';
 
 export type WicketAlertUiState =
@@ -33,6 +34,7 @@ export type WicketAlertUiState =
  */
 export function WicketAlertControl({ matchId }: { matchId: string }) {
   const { token, user } = useAuth();
+  const isOnline = useOnlineStatus();
   const [uiState, setUiState] = useState<WicketAlertUiState>(() =>
     isWebPushSupported() ? 'default' : 'unsupported',
   );
@@ -117,7 +119,7 @@ export function WicketAlertControl({ matchId }: { matchId: string }) {
   }, [syncState]);
 
   const handleEnable = async () => {
-    if (inFlightRef.current || !token || !vapidPublicKey) return;
+    if (!isOnline || inFlightRef.current || !token || !vapidPublicKey) return;
     inFlightRef.current = true;
     setMessage(null);
     setUiState('subscribing');
@@ -174,7 +176,7 @@ export function WicketAlertControl({ matchId }: { matchId: string }) {
   };
 
   const handleDisable = async () => {
-    if (inFlightRef.current || !token || !activeSubId) return;
+    if (!isOnline || inFlightRef.current || !token || !activeSubId) return;
     inFlightRef.current = true;
     setMessage(null);
     setUiState('unsubscribing');
@@ -236,18 +238,20 @@ export function WicketAlertControl({ matchId }: { matchId: string }) {
         ) : uiState === 'subscribed' ? (
           <button
             type="button"
+            disabled={!isOnline}
             onClick={() => void handleDisable()}
-            className="kb-focus rounded-lg border border-pitch-700 bg-pitch-850 px-3 py-1.5 font-semibold text-slate-200 hover:bg-pitch-800"
+            className="kb-focus rounded-lg border border-pitch-700 bg-pitch-850 px-3 py-1.5 font-semibold text-slate-200 hover:bg-pitch-800 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            Disable alerts
+            {!isOnline ? 'Offline' : 'Disable alerts'}
           </button>
         ) : uiState === 'default' || uiState === 'error' ? (
           <button
             type="button"
+            disabled={!isOnline}
             onClick={() => void handleEnable()}
-            className="kb-focus rounded-lg bg-emerald-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-emerald-400"
+            className="kb-focus rounded-lg bg-emerald-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            Enable wicket alerts
+            {!isOnline ? 'Offline' : 'Enable wicket alerts'}
           </button>
         ) : uiState === 'subscribing' || uiState === 'unsubscribing' ? (
           <span className="text-slate-300">

@@ -1,4 +1,5 @@
-import type { BallEvent, MatchScorecard, MatchSummary } from '../types/realtime';
+import { CACHE_SOURCE_HEADER, SYNCED_AT_HEADER } from '../lib/pwa';
+import type { MatchScorecard, MatchSummary } from '../types/realtime';
 
 // Wrapper ensures globalThis.fetch is never invoked with an invalid `this` receiver in browsers.
 const defaultFetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
@@ -14,18 +15,41 @@ export class MatchApiError extends Error {
   }
 }
 
+export type SnapshotCacheSource = 'network' | 'cache';
+
+export interface MatchesWithMeta {
+  matches: MatchSummary[];
+  syncedAt: string | null;
+  source: SnapshotCacheSource;
+}
+
+export interface ScorecardWithMeta {
+  scorecard: MatchScorecard;
+  syncedAt: string | null;
+  source: SnapshotCacheSource;
+}
+
 export interface SimulateStepResponse {
   action: 'step';
   matchId: string;
   simEnabled: boolean;
-  ball: BallEvent;
+  ball: import('../types/realtime').BallEvent;
 }
 
-export async function fetchMatchesRequest(
+function readCacheSource(res: Response): SnapshotCacheSource {
+  return res.headers?.get(CACHE_SOURCE_HEADER) === 'cache' ? 'cache' : 'network';
+}
+
+function readSyncedAt(res: Response): string | null {
+  return res.headers?.get(SYNCED_AT_HEADER) ?? null;
+}
+
+export async function fetchMatchesWithMetaRequest(
   fetchFn: typeof fetch = defaultFetch,
   signal?: AbortSignal,
-): Promise<MatchSummary[]> {
-  const res = await fetchFn('/api/matches', { cache: 'no-store', signal });
+): Promise<MatchesWithMeta> {
+  const runFetch = fetchFn;
+  const res = await runFetch('/api/matches', { cache: 'no-store', signal });
   const body = (await res.json().catch(() => null)) as
     | { matches?: MatchSummary[]; error?: string; code?: string }
     | null;
@@ -36,15 +60,28 @@ export async function fetchMatchesRequest(
       body?.code ?? `HTTP_${res.status}`,
     );
   }
-  return body.matches;
+  return {
+    matches: body.matches,
+    syncedAt: readSyncedAt(res),
+    source: readCacheSource(res),
+  };
 }
 
-export async function fetchScorecardRequest(
+export async function fetchMatchesRequest(
+  fetchFn: typeof fetch = defaultFetch,
+  signal?: AbortSignal,
+): Promise<MatchSummary[]> {
+  const { matches } = await fetchMatchesWithMetaRequest(fetchFn, signal);
+  return matches;
+}
+
+export async function fetchScorecardWithMetaRequest(
   matchId: string,
   fetchFn: typeof fetch = defaultFetch,
   signal?: AbortSignal,
-): Promise<MatchScorecard> {
-  const res = await fetchFn(`/api/matches/${encodeURIComponent(matchId)}/scorecard`, {
+): Promise<ScorecardWithMeta> {
+  const runFetch = fetchFn;
+  const res = await runFetch(`/api/matches/${encodeURIComponent(matchId)}/scorecard`, {
     cache: 'no-store',
     signal,
   });
@@ -58,7 +95,20 @@ export async function fetchScorecardRequest(
       body?.code ?? `HTTP_${res.status}`,
     );
   }
-  return body;
+  return {
+    scorecard: body,
+    syncedAt: readSyncedAt(res),
+    source: readCacheSource(res),
+  };
+}
+
+export async function fetchScorecardRequest(
+  matchId: string,
+  fetchFn: typeof fetch = defaultFetch,
+  signal?: AbortSignal,
+): Promise<MatchScorecard> {
+  const { scorecard } = await fetchScorecardWithMetaRequest(matchId, fetchFn, signal);
+  return scorecard;
 }
 
 export async function simulateStepRequest(
@@ -67,7 +117,8 @@ export async function simulateStepRequest(
   fetchFn: typeof fetch = defaultFetch,
   signal?: AbortSignal,
 ): Promise<SimulateStepResponse> {
-  const res = await fetchFn(`/api/matches/${encodeURIComponent(matchId)}/simulate`, {
+  const runFetch = fetchFn;
+  const res = await runFetch(`/api/matches/${encodeURIComponent(matchId)}/simulate`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

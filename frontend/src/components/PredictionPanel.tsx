@@ -11,6 +11,7 @@ import {
   type PredictionBucket,
 } from '../api/predictions';
 import { useAuth } from '../context/AuthContext';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 
 export interface PredictionPanelProps {
   matchId: string;
@@ -33,6 +34,7 @@ function getEligibleKey(eligible: MyPredictionsResponse['eligible']): string | n
  */
 export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: PredictionPanelProps) {
   const { token, isAuthenticated } = useAuth();
+  const isOnline = useOnlineStatus();
   const [data, setData] = useState<MyPredictionsResponse | null>(null);
   const [selectedBucket, setSelectedBucket] = useState<PredictionBucket>('6-10');
   const [loading, setLoading] = useState(false);
@@ -104,7 +106,7 @@ export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: Predic
   }, [isAuthenticated, token, cycleNumber, refreshVersion, loadState]);
 
   const handleSubmit = async () => {
-    if (!token || !data?.eligible || submitting) return;
+    if (!isOnline || !token || !data?.eligible || submitting) return;
     setSubmitting(true);
     setMessage(null);
     const target = data.eligible;
@@ -170,6 +172,16 @@ export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: Predic
         </span>
       </div>
 
+      {!isOnline && (
+        <p
+          role="status"
+          aria-live="polite"
+          className="mt-3 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
+        >
+          Predictions require an active connection and are disabled while offline.
+        </p>
+      )}
+
       {!isAuthenticated ? (
         <div className="kb-card-muted mt-4 flex flex-wrap items-center justify-between gap-3 p-4">
           <p className="text-sm text-slate-300">
@@ -234,10 +246,14 @@ export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: Predic
                   <button
                     type="button"
                     onClick={() => void handleSubmit()}
-                    disabled={submitting}
+                    disabled={submitting || !isOnline}
                     className="kb-focus ml-auto rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
                   >
-                    {submitting ? 'Submitting…' : 'Submit Prediction'}
+                    {!isOnline
+                      ? 'Offline — Disabled'
+                      : submitting
+                        ? 'Submitting…'
+                        : 'Submit Prediction'}
                   </button>
                 </div>
               )}

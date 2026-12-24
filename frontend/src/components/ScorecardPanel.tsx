@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
-import { fetchScorecardRequest } from '../api/matches';
+import { fetchScorecardWithMetaRequest, MatchApiError, type SnapshotCacheSource } from '../api/matches';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { getNextTabIndex } from '../lib/match-ui';
-import type { MatchScorecard } from '../types/realtime';
+import { formatSyncedAt, isNewerOrEqualScorecard } from '../lib/pwa';
+import type { ConnectionStatus, MatchScorecard } from '../types/realtime';
 import { RefreshIcon } from './Icons';
 import {
   Card,
@@ -17,26 +19,39 @@ export interface ScorecardPanelProps {
   cycleNumber: number;
   /** Fetch only when the Scorecard tab is active so inactive tabs create zero extra API load. */
   active: boolean;
+  /** Stream connection status so reconnecting refreshes the authoritative scorecard cleanly. */
+  wsStatus?: ConnectionStatus;
 }
 
 /**
  * Authoritative batting, bowling, extras, and fall-of-wickets scorecard backed by
  * GET /api/matches/:id/scorecard (computed from persisted deliveries via canonical scoring math).
+ * Supports offline read-only viewing from Service Worker Cache Storage with explicit sync metadata.
  */
-export function ScorecardPanel({ matchId, cycleNumber, active }: ScorecardPanelProps) {
+export function ScorecardPanel({ matchId, cycleNumber, active, wsStatus }: ScorecardPanelProps) {
+  const isOnline = useOnlineStatus();
   const [data, setData] = useState<MatchScorecard | null>(null);
+  const [cacheSource, setCacheSource] = useState<SnapshotCacheSource>('network');
+  const [syncedAt, setSyncedAt] = useState<string | null>(null);
+  const [offlineMiss, setOfflineMiss] = useState(false);
   const [selectedInnings, setSelectedInnings] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const reqIdRef = useRef(0);
+  const dataRef = useRef<MatchScorecard | null>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  dataRef.current = data;
 
   // Clear previous match data when navigating between match IDs so stale stats never flash.
   useEffect(() => {
     reqIdRef.current += 1;
     abortRef.current?.abort();
     setData(null);
+    dataRef.current = null;
+    setCacheSource('network');
+    setSyncedAt(null);
+    setOfflineMiss(false);
     setSelectedInnings(null);
     setError(null);
   }, [matchId]);
@@ -49,10 +64,22 @@ export function ScorecardPanel({ matchId, cycleNumber, active }: ScorecardPanelP
     reqIdRef.current = reqId;
     setLoading(true);
     setError(null);
+    setOfflineMiss(false);
     try {
-      const res = await fetchScorecardRequest(matchId, undefined, controller.signal);
+      const { scorecard: res, syncedAt: nextSyncedAt, source } = await fetchScorecardWithMetaRequest(
+        matchId,
+        undefined,
+        controller.signal,
+      );
       if (controller.signal.aborted || reqId !== reqIdRef.current) return;
+      // Do not regress UI with an older snapshot (e.g. delayed network or stale cache).
+      if (!isNewerOrEqualScorecard(dataRef.current, res)) {
+        return;
+      }
+      dataRef.current = res;
       setData(res);
+      setCacheSource(source);
+      setSyncedAt(nextSyncedAt ?? new Date().toISOString());
       setSelectedInnings((prev) => {
         if (prev !== null && res.innings.some((i) => i.inningsNumber === prev)) {
           return prev;
@@ -61,11 +88,22 @@ export function ScorecardPanel({ matchId, cycleNumber, active }: ScorecardPanelP
       });
     } catch (err) {
       if (controller.signal.aborted || reqId !== reqIdRef.current) return;
+      if (
+        !isOnline ||
+        (err instanceof MatchApiError && err.code === 'OFFLINE_NO_CACHE')
+      ) {
+        if (!dataRef.current) {
+          setOfflineMiss(true);
+          return;
+        }
+        setCacheSource('cache');
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Unable to load scorecard');
     } finally {
       if (!controller.signal.aborted && reqId === reqIdRef.current) setLoading(false);
     }
-  }, [matchId]);
+  }, [matchId, isOnline]);
 
   const handleInningsKeyDown = (index: number, event: KeyboardEvent<HTMLButtonElement>) => {
     const count = data?.innings.length ?? 0;
@@ -80,7 +118,9 @@ export function ScorecardPanel({ matchId, cycleNumber, active }: ScorecardPanelP
     if (!active) return;
     void loadScorecard();
     return () => abortRef.current?.abort();
-  }, [active, matchId, cycleNumber, loadScorecard]);
+  }, [active, matchId, cycleNumber, isOnline, wsStatus, loadScorecard]);
+
+  const showingSaved = Boolean(data) && (!isOnline || cacheSource === 'cache');
 
   const activeInn =
     data?.innings.find((i) => i.inningsNumber === selectedInnings) ??
@@ -94,23 +134,52 @@ export function ScorecardPanel({ matchId, cycleNumber, active }: ScorecardPanelP
         title="Full Match Scorecard"
         subtitle={
           data
-            ? `Cycle #${data.cycleNumber} · Authoritative stats from GET /api/matches/${matchId}/scorecard`
+            ? `Cycle #${data.cycleNumber} · Seq #${data.lastSeq}${syncedAt ? ` · Updated ${formatSyncedAt(syncedAt)}` : ''}`
             : 'Authoritative batting & bowling figures'
         }
         action={
           <button
             type="button"
             onClick={() => void loadScorecard()}
-            disabled={loading}
+            disabled={loading || !isOnline}
             className="kb-focus inline-flex items-center gap-1.5 rounded-lg border border-pitch-700 bg-pitch-850 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-pitch-800 disabled:opacity-50"
           >
             <RefreshIcon className="h-3.5 w-3.5" />
-            Refresh
+            {isOnline ? 'Refresh' : 'Offline'}
           </button>
         }
       />
 
-      {error ? (
+      {showingSaved && data && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200"
+        >
+          <div>
+            <strong className="font-semibold text-amber-100">
+              {!isOnline ? 'Offline Mode — Saved Scorecard' : 'Showing Cached Scorecard'}
+            </strong>
+            <span className="ml-2 text-amber-200/90 tabular-nums">
+              Cycle #{data.cycleNumber} · Seq #{data.lastSeq} · Saved {formatSyncedAt(syncedAt)}
+            </span>
+          </div>
+          {!isOnline && (
+            <span className="text-[11px] text-amber-200/80">
+              Read-only until connection returns
+            </span>
+          )}
+        </div>
+      )}
+
+      {offlineMiss && !data ? (
+        <div className="mt-4">
+          <EmptyState
+            title="No saved scorecard available offline"
+            description="Reconnect to the internet and open this match scorecard once to save it for offline viewing."
+          />
+        </div>
+      ) : error ? (
         <div className="mt-4">
           <ErrorBanner message={error} onRetry={() => void loadScorecard()} />
         </div>

@@ -174,3 +174,11 @@ How we guarantee zero races:
    - Insert into `chat_messages` (`moderation_status = 'APPROVED'`).
    - Broadcast WS `chat` event to all clients subscribed to `matchId`.
    - Frontend renders `text` strictly as plain JSX text (auto-escaped by React — **never** `dangerouslySetInnerHTML`) to prevent XSS.
+
+---
+
+## 4. Offline Fallback & Reconnection Semantics (Phase 13.2 — B2)
+- **WebSocket stays offline when `navigator.onLine === false`:** On browser `offline`, `useMatchStream` closes the active socket cleanly, cancels pending timers, and reads the saved public `GET /api/matches` snapshot from the Service Worker cache (`X-Krikbuzz-Cache-Source: cache`) without attempting failing WebSocket reconnect loops.
+- **Public-only network-first caching:** `GET /api/matches` and `GET /api/matches/:id/scorecard` use a bounded 4-second network timeout with automatic fallback to Cache Storage on network error or `502`/`503`/`504`. Stale responses cannot overwrite newer cached `(cycleNumber, lastSeq)` snapshots.
+- **Reconnect recovery:** When the browser emits `online`, `useMatchStream` fetches a fresh network snapshot when viewing cached data (or resumes directly from `lastAppliedSeq`), opens a single WebSocket stream with `?since=<lastAppliedSeq>` to replay missed deliveries monotonically, and `ScorecardPanel` automatically refreshes its authoritative scorecard.
+- **Honest UI status:** Cached snapshots are always labeled **Offline Mode / Saved Snapshot** with their `X-Krikbuzz-Synced-At` timestamp — never as live streaming data. No offline write queuing is performed for auth, predictions, chat, Ask the Match, push subscriptions, or admin simulate actions.

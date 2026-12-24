@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { CACHE_SOURCE_HEADER, SYNCED_AT_HEADER } from '../lib/pwa';
 import {
   applyCommentaryEvent,
   applyIncomingBall,
@@ -55,8 +56,18 @@ export interface UseMatchStreamResult {
   summarySyncVersion: number;
   /** Attaches catch-up commentary fetched from REST without altering ball ordering or seq. */
   applyCatchUpCommentaries: (items: ReadonlyArray<{ ballSeq: number; text: string }>) => void;
+  /** True when the displayed match summary was served from Service Worker cache. */
+  isFromCache: boolean;
+  /** ISO timestamp from `X-Krikbuzz-Synced-At` for the latest snapshot sync. */
+  snapshotSyncedAt: string | null;
   errorMessage: string | null;
   retry: () => void;
+}
+
+interface SnapshotResult {
+  match: MatchSummary;
+  source: 'network' | 'cache';
+  syncedAt: string | null;
 }
 
 // Module-scope default factories prevent fresh identities on every render from re-running
@@ -92,6 +103,8 @@ export function useMatchStream({
   const [chatSyncVersion, setChatSyncVersion] = useState<number>(0);
   const [commentarySyncVersion, setCommentarySyncVersion] = useState<number>(0);
   const [summarySyncVersion, setSummarySyncVersion] = useState<number>(0);
+  const [isFromCache, setIsFromCache] = useState<boolean>(false);
+  const [snapshotSyncedAt, setSnapshotSyncedAt] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState<number>(0);
 
@@ -114,7 +127,8 @@ export function useMatchStream({
   const reconnectTimerRef = useRef<number | null>(null);
   const stableTimerRef = useRef<number | null>(null);
   const snapshotRetryTimerRef = useRef<number | null>(null);
-  const inFlightSnapshotRef = useRef<Promise<MatchSummary | null> | null>(null);
+  const inFlightSnapshotRef = useRef<Promise<SnapshotResult | null> | null>(null);
+  const isFromCacheRef = useRef(false);
   const attemptRef = useRef(0);
   const snapshotAttemptRef = useRef(0);
   const predictionSyncKeyRef = useRef<string | null>(null);
@@ -159,25 +173,30 @@ export function useMatchStream({
   }, []);
 
   const refreshSnapshot = useCallback(
-    async (signal: AbortSignal): Promise<MatchSummary | null> => {
+    async (signal: AbortSignal): Promise<SnapshotResult | null> => {
       // Coalesce concurrent callers so only ONE GET /api/matches request is ever in flight.
       if (inFlightSnapshotRef.current) {
         return inFlightSnapshotRef.current;
       }
-      const pending = (async () => {
+      const pending = (async (): Promise<SnapshotResult> => {
         // Call via local variable (never `fetchFnRef.current(...)`) so even an injected native
         // `window.fetch` is never invoked with the React ref object as its `this` receiver.
         const runFetch = fetchFnRef.current;
         const res = await runFetch('/api/matches', { signal, cache: 'no-store' });
         if (!res.ok) {
-          throw new Error(`Failed to load match snapshot (HTTP ${res.status})`);
+          const errBody = (await res.json().catch(() => null)) as
+            | { error?: string; code?: string }
+            | null;
+          throw new Error(errBody?.error ?? `Failed to load match snapshot (HTTP ${res.status})`);
         }
         const data = (await res.json()) as { matches?: MatchSummary[] };
         const found = data.matches?.find((m) => m.id === matchId) ?? null;
         if (!found) {
           throw new Error(`Match "${matchId}" was not found`);
         }
-        return found;
+        const source = res.headers?.get(CACHE_SOURCE_HEADER) === 'cache' ? 'cache' : 'network';
+        const syncedAt = res.headers?.get(SYNCED_AT_HEADER) ?? null;
+        return { match: found, source, syncedAt };
       })().finally(() => {
         inFlightSnapshotRef.current = null;
       });
@@ -298,8 +317,12 @@ export function useMatchStream({
             clearTimers();
             attemptRef.current = 0;
             void refreshSnapshot(abortController.signal)
-              .then((fresh) => {
-                if (!fresh || disposedRef.current || generationRef.current !== gen) return;
+              .then((freshResult) => {
+                if (!freshResult || disposedRef.current || generationRef.current !== gen) return;
+                const fresh = freshResult.match;
+                isFromCacheRef.current = freshResult.source === 'cache';
+                setIsFromCache(freshResult.source === 'cache');
+                if (freshResult.syncedAt) setSnapshotSyncedAt(freshResult.syncedAt);
                 setMatch(fresh);
                 streamStateRef.current = {
                   lastAppliedSeq: fresh.lastSeq,
@@ -321,6 +344,8 @@ export function useMatchStream({
             return;
           }
 
+          isFromCacheRef.current = false;
+          setIsFromCache(false);
           setStatus('live');
           setErrorMessage(null);
           // Refresh authoritative standings, prediction eligibility & chat catch-up on connect/reconnect.
@@ -422,9 +447,10 @@ export function useMatchStream({
         // On cycle or innings transition, fetch authoritative batting team, target, and RRR.
         if (transitioned) {
           void refreshSnapshot(abortController.signal)
-            .then((fresh) => {
-              if (!fresh || disposedRef.current || generationRef.current !== gen) return;
-              setMatch((current) => mergeRefreshedMatchSnapshot(current, fresh));
+            .then((freshResult) => {
+              if (!freshResult || disposedRef.current || generationRef.current !== gen) return;
+              if (freshResult.syncedAt) setSnapshotSyncedAt(freshResult.syncedAt);
+              setMatch((current) => mergeRefreshedMatchSnapshot(current, freshResult.match));
             })
             .catch(() => undefined);
         }
@@ -453,7 +479,7 @@ export function useMatchStream({
       if (disposedRef.current) return;
       attemptRef.current = 0;
       snapshotAttemptRef.current = 0;
-      if (streamStateRef.current.lastAppliedSeq > 0 && connectFn) {
+      if (streamStateRef.current.lastAppliedSeq > 0 && !isFromCacheRef.current && connectFn) {
         connectFn(streamStateRef.current.lastAppliedSeq, true);
       } else if (loadInitialSnapshot) {
         void loadInitialSnapshot();
@@ -464,19 +490,24 @@ export function useMatchStream({
 
     loadInitialSnapshot = async () => {
       if (disposedRef.current || abortController.signal.aborted) return;
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        setStatus('offline');
-        return;
+      const browserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+      if (!browserOffline) {
+        setStatus(snapshotAttemptRef.current > 0 ? 'reconnecting' : 'connecting');
+        setErrorMessage(null);
       }
 
-      setStatus(snapshotAttemptRef.current > 0 ? 'reconnecting' : 'connecting');
-      setErrorMessage(null);
       try {
-        const snapshot = await refreshSnapshot(abortController.signal);
-        if (disposedRef.current || abortController.signal.aborted || !snapshot) return;
+        // Always attempt GET /api/matches even when offline so the Service Worker can serve
+        // the last saved public match snapshot cleanly without opening a failing WebSocket.
+        const snapshotResult = await refreshSnapshot(abortController.signal);
+        if (disposedRef.current || abortController.signal.aborted || !snapshotResult) return;
 
-        // Recovery succeeded: reset snapshot backoff counter cleanly.
-        snapshotAttemptRef.current = 0;
+        const { match: snapshot, source, syncedAt } = snapshotResult;
+        const cached = source === 'cache';
+        isFromCacheRef.current = cached;
+        setIsFromCache(cached);
+        setSnapshotSyncedAt(syncedAt);
         setMatch(snapshot);
         predictionSyncKeyRef.current = null;
         streamStateRef.current = {
@@ -490,15 +521,40 @@ export function useMatchStream({
         setLastAppliedSeq(snapshot.lastSeq);
         setRecentBalls([]);
 
-        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        if (browserOffline || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
           setStatus('offline');
+          setErrorMessage(null);
           return;
         }
+
+        if (cached) {
+          // Backend was unreachable/timed out while browser reports online: never pretend cached data is live.
+          const delayMs = computeSnapshotRetryPlan(snapshotAttemptRef.current);
+          snapshotAttemptRef.current += 1;
+          setStatus('error');
+          setErrorMessage(
+            `Backend unavailable — showing saved snapshot, retrying in ${Math.round(delayMs / 1000)}s`,
+          );
+          if (snapshotRetryTimerRef.current !== null) {
+            window.clearTimeout(snapshotRetryTimerRef.current);
+          }
+          snapshotRetryTimerRef.current = window.setTimeout(() => {
+            snapshotRetryTimerRef.current = null;
+            if (!disposedRef.current && loadInitialSnapshot) {
+              void loadInitialSnapshot();
+            }
+          }, delayMs);
+          return;
+        }
+
+        // Recovery succeeded from network: reset snapshot backoff counter cleanly.
+        snapshotAttemptRef.current = 0;
         connectFn?.(snapshot.lastSeq, false);
       } catch (err) {
         if (disposedRef.current || abortController.signal.aborted) return;
-        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        if (browserOffline || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
           setStatus('offline');
+          setErrorMessage('You are offline and no saved match snapshot is cached yet.');
           return;
         }
         const delayMs = computeSnapshotRetryPlan(snapshotAttemptRef.current);
@@ -569,6 +625,8 @@ export function useMatchStream({
     commentarySyncVersion,
     summarySyncVersion,
     applyCatchUpCommentaries,
+    isFromCache,
+    snapshotSyncedAt,
     errorMessage,
     retry,
   };
