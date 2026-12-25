@@ -1,0 +1,40 @@
+# Git & editor files
+.git
+.gitignore
+.vscode
+.idea
+.DS_Store
+
+# Environment files & secrets (never enter Docker build context!)
+.env
+.env.*
+!.env.example
+!.env.production.example
+backend/.env
+backend/.env.*
+frontend/.env
+frontend/.env.*
+
+# Dependencies & build outputs (installed/built cleanly inside container stages)
+node_modules
+backend/node_modules
+frontend/node_modules
+backend/dist
+frontend/dist
+backend/src/generated
+coverage
+.vitest
+*.tsbuildinfo
+
+# Logs, temp files & database backups
+*.log
+npm-debug.log*
+tmp
+.tmp
+backups
+*.dump
+*.sql.gz
+
+# Documentation & tests not required in production image builds
+docs
+README.md

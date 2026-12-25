@@ -1,0 +1,230 @@
+# Krikbuzz Live — Local Production Docker Compose Stack
+# Completely isolated from docker-compose.dev.yml (separate project name, network, and DB volume).
+# Only Nginx publishes a host port (127.0.0.1:8080); PostgreSQL, Redis, and backend remain internal.
+# Usage:
+#   docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build
+
+name: krikbuzz-live-prod-local
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in production env file}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in production env file}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in production env file}
+    volumes:
+      - krikbuzz_prod_pg_data:/var/lib/postgresql/data
+    networks:
+      - krikbuzz_prod_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    stop_grace_period: 30s
+    logging: *default-logging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # noeviction ensures active distributed rate-limit keys are never silently evicted under pressure.
+    command:
+      [
+        "redis-server",
+        "--save", "",
+        "--appendonly", "no",
+        "--maxmemory", "${REDIS_MAXMEMORY:-128mb}",
+        "--maxmemory-policy", "noeviction",
+      ]
+    networks:
+      - krikbuzz_prod_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+    stop_grace_period: 10s
+    logging: *default-logging
+
+  # Dedicated one-shot migration service: runs prisma migrate deploy once and exits 0.
+  # Never restarts in a loop; backend replicas wait for service_completed_successfully.
+  migrate:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      target: migrator
+    image: krikbuzz-live-migrator:local
+    restart: "no"
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in production env file}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - krikbuzz_prod_net
+    logging: *default-logging
+
+  # Production backend (no fixed container_name so `--scale backend=2` works cleanly).
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      target: runtime
+    image: krikbuzz-live-backend:local
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in production env file}
+      PG_POOL_MAX: ${PG_POOL_MAX:-10}
+      PG_POOL_IDLE_TIMEOUT_MS: ${PG_POOL_IDLE_TIMEOUT_MS:-30000}
+      PG_POOL_CONNECTION_TIMEOUT_MS: ${PG_POOL_CONNECTION_TIMEOUT_MS:-5000}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in production env file}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-24h}
+      JWT_ISSUER: ${JWT_ISSUER:-krikbuzz-live}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-krikbuzz-live-api}
+      BCRYPT_ROUNDS: ${BCRYPT_ROUNDS:-12}
+      TRUST_PROXY: ${TRUST_PROXY:-1}
+      AUTH_RATE_LIMIT_WINDOW_MS: ${AUTH_RATE_LIMIT_WINDOW_MS:-60000}
+      AUTH_RATE_LIMIT_MAX_IP: ${AUTH_RATE_LIMIT_MAX_IP:-20}
+      AUTH_RATE_LIMIT_MAX_LOGIN_ACCOUNT: ${AUTH_RATE_LIMIT_MAX_LOGIN_ACCOUNT:-10}
+      AUTH_MAX_CONCURRENT_BCRYPT: ${AUTH_MAX_CONCURRENT_BCRYPT:-8}
+      SIMULATOR_ENABLED: ${SIMULATOR_ENABLED:-true}
+      SIMULATOR_INTERVAL_MS: ${SIMULATOR_INTERVAL_MS:-2500}
+      SIMULATOR_LEASE_DURATION_MS: ${SIMULATOR_LEASE_DURATION_MS:-10000}
+      SIMULATOR_LEASE_RENEW_INTERVAL_MS: ${SIMULATOR_LEASE_RENEW_INTERVAL_MS:-3000}
+      WS_HEARTBEAT_INTERVAL_MS: ${WS_HEARTBEAT_INTERVAL_MS:-30000}
+      WS_RECONCILE_INTERVAL_MS: ${WS_RECONCILE_INTERVAL_MS:-400}
+      WS_MAX_CONNECTIONS: ${WS_MAX_CONNECTIONS:-500}
+      WS_MAX_CONCURRENT_UPGRADES: ${WS_MAX_CONCURRENT_UPGRADES:-100}
+      WS_MAX_PAYLOAD_BYTES: ${WS_MAX_PAYLOAD_BYTES:-16384}
+      WS_MAX_BUFFERED_BYTES: ${WS_MAX_BUFFERED_BYTES:-1048576}
+      WS_REPLAY_BATCH_SIZE: ${WS_REPLAY_BATCH_SIZE:-500}
+      WS_MAX_REPLAY_BUFFER_EVENTS: ${WS_MAX_REPLAY_BUFFER_EVENTS:-500}
+      WS_MAX_CONCURRENT_REPLAYS: ${WS_MAX_CONCURRENT_REPLAYS:-20}
+      WS_ALLOWED_ORIGINS: ${WS_ALLOWED_ORIGINS:?Set WS_ALLOWED_ORIGINS in production env file}
+      REDIS_ENABLED: ${REDIS_ENABLED:-true}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-krikbuzz:prod}
+      REDIS_CONNECT_TIMEOUT_MS: ${REDIS_CONNECT_TIMEOUT_MS:-5000}
+      REDIS_RECONNECT_MAX_DELAY_MS: ${REDIS_RECONNECT_MAX_DELAY_MS:-5000}
+      REDIS_RATE_LIMIT_FAIL_OPEN: "false"
+      AI_PROVIDER: ${AI_PROVIDER:-groq}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
+      GROQ_ALLOW_CUSTOM_BASE_URL: ${GROQ_ALLOW_CUSTOM_BASE_URL:-false}
+      GROQ_MODERATION_MODEL: ${GROQ_MODERATION_MODEL:-openai/gpt-oss-20b}
+      GROQ_COMMENTARY_MODEL: ${GROQ_COMMENTARY_MODEL:-openai/gpt-oss-20b}
+      GROQ_ASK_MODEL: ${GROQ_ASK_MODEL:-openai/gpt-oss-20b}
+      GROQ_SUMMARY_MODEL: ${GROQ_SUMMARY_MODEL:-openai/gpt-oss-20b}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
+      OPENROUTER_ALLOW_CUSTOM_BASE_URL: ${OPENROUTER_ALLOW_CUSTOM_BASE_URL:-false}
+      OPENROUTER_MODERATION_MODEL: ${OPENROUTER_MODERATION_MODEL:-}
+      OPENROUTER_COMMENTARY_MODEL: ${OPENROUTER_COMMENTARY_MODEL:-}
+      OPENROUTER_ASK_MODEL: ${OPENROUTER_ASK_MODEL:-}
+      OPENROUTER_SUMMARY_MODEL: ${OPENROUTER_SUMMARY_MODEL:-}
+      AI_MODERATION_TIMEOUT_MS: ${AI_MODERATION_TIMEOUT_MS:-10000}
+      AI_MODERATION_MAX_CONCURRENT: ${AI_MODERATION_MAX_CONCURRENT:-2}
+      AI_MODERATION_MAX_REQUESTS_PER_MINUTE: ${AI_MODERATION_MAX_REQUESTS_PER_MINUTE:-25}
+      AI_GLOBAL_MAX_REQUESTS_PER_MINUTE: ${AI_GLOBAL_MAX_REQUESTS_PER_MINUTE:-25}
+      AI_GLOBAL_MAX_REQUESTS_PER_DAY: ${AI_GLOBAL_MAX_REQUESTS_PER_DAY:-900}
+      AI_GLOBAL_MAX_TOKENS_PER_MINUTE: ${AI_GLOBAL_MAX_TOKENS_PER_MINUTE:-7000}
+      AI_GLOBAL_MAX_TOKENS_PER_DAY: ${AI_GLOBAL_MAX_TOKENS_PER_DAY:-180000}
+      AI_GLOBAL_MAX_CONCURRENT: ${AI_GLOBAL_MAX_CONCURRENT:-2}
+      AI_INTERACTIVE_RESERVED_RPM: ${AI_INTERACTIVE_RESERVED_RPM:-10}
+      AI_INTERACTIVE_RESERVED_RPD: ${AI_INTERACTIVE_RESERVED_RPD:-300}
+      AI_INTERACTIVE_RESERVED_TPM: ${AI_INTERACTIVE_RESERVED_TPM:-1500}
+      AI_INTERACTIVE_RESERVED_TPD: ${AI_INTERACTIVE_RESERVED_TPD:-40000}
+      AI_INTERACTIVE_RESERVED_CONCURRENT: ${AI_INTERACTIVE_RESERVED_CONCURRENT:-1}
+      AI_COMMENTARY_ENABLED: ${AI_COMMENTARY_ENABLED:-false}
+      AI_COMMENTARY_BATCH_SIZE: ${AI_COMMENTARY_BATCH_SIZE:-5}
+      AI_COMMENTARY_BATCH_WAIT_MS: ${AI_COMMENTARY_BATCH_WAIT_MS:-10500}
+      AI_COMMENTARY_MAX_CONCURRENT: ${AI_COMMENTARY_MAX_CONCURRENT:-1}
+      AI_COMMENTARY_TIMEOUT_MS: ${AI_COMMENTARY_TIMEOUT_MS:-15000}
+      AI_COMMENTARY_MAX_ATTEMPTS: ${AI_COMMENTARY_MAX_ATTEMPTS:-3}
+      AI_COMMENTARY_LEASE_MS: ${AI_COMMENTARY_LEASE_MS:-60000}
+      AI_COMMENTARY_MAX_PENDING_BACKLOG: ${AI_COMMENTARY_MAX_PENDING_BACKLOG:-200}
+      AI_ASK_TIMEOUT_MS: ${AI_ASK_TIMEOUT_MS:-10000}
+      AI_ASK_MAX_CONCURRENT_GLOBAL: ${AI_ASK_MAX_CONCURRENT_GLOBAL:-2}
+      AI_ASK_MAX_CONCURRENT_PER_IP: ${AI_ASK_MAX_CONCURRENT_PER_IP:-2}
+      AI_ASK_RATE_LIMIT_PER_IP_PER_MINUTE: ${AI_ASK_RATE_LIMIT_PER_IP_PER_MINUTE:-10}
+      AI_SUMMARY_ENABLED: ${AI_SUMMARY_ENABLED:-false}
+      AI_SUMMARY_TIMEOUT_MS: ${AI_SUMMARY_TIMEOUT_MS:-15000}
+      AI_SUMMARY_MAX_ATTEMPTS: ${AI_SUMMARY_MAX_ATTEMPTS:-3}
+      AI_SUMMARY_LEASE_MS: ${AI_SUMMARY_LEASE_MS:-60000}
+      AI_SUMMARY_POLL_INTERVAL_MS: ${AI_SUMMARY_POLL_INTERVAL_MS:-1500}
+      PUSH_ENABLED: ${PUSH_ENABLED:-false}
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-}
+      PUSH_WORKER_CONCURRENCY: ${PUSH_WORKER_CONCURRENCY:-5}
+      PUSH_REQUEST_TIMEOUT_MS: ${PUSH_REQUEST_TIMEOUT_MS:-5000}
+      PUSH_MAX_ATTEMPTS: ${PUSH_MAX_ATTEMPTS:-3}
+      PUSH_JOB_LEASE_MS: ${PUSH_JOB_LEASE_MS:-30000}
+      PUSH_NOTIFICATION_TTL_SECONDS: ${PUSH_NOTIFICATION_TTL_SECONDS:-180}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - krikbuzz_prod_net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4000/api/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    stop_grace_period: 15s
+    logging: *default-logging
+
+  nginx:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      target: runtime
+    image: krikbuzz-live-nginx:local
+    restart: unless-stopped
+    ports:
+      # Local production verification binds strictly to loopback; public EC2 uses 80/443.
+      - "127.0.0.1:${HTTP_PORT:-8080}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - krikbuzz_prod_net
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/nginx-health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    stop_grace_period: 10s
+    logging: *default-logging
+
+networks:
+  krikbuzz_prod_net:
+    driver: bridge
+
+volumes:
+  krikbuzz_prod_pg_data:
+    name: krikbuzz_prod_pg_data

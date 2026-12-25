@@ -191,3 +191,115 @@ Total required PostgreSQL connections:
    - **B3 Voice Ask HTTPS & Browser Notes:** No extra backend environment variables, dependencies, or Nginx routes are required for B3. Microphone access and `SpeechRecognition` require HTTPS in production (`localhost` is treated as secure in local dev). Ensure no `Permissions-Policy: microphone=()` header blocks same-origin microphone access if restrictive security headers are added later (use `microphone=(self)` if explicitly set). Supported on modern Chromium/Edge and Safari; browsers without `SpeechRecognition` automatically fall back to text input.
    - **AI Capacity Hardening Config:** Explicitly configure `AI_GLOBAL_MAX_TOKENS_PER_DAY`, `AI_INTERACTIVE_RESERVED_TPM`, `AI_INTERACTIVE_RESERVED_TPD`, and `AI_INTERACTIVE_RESERVED_CONCURRENT` (`< AI_GLOBAL_MAX_CONCURRENT`, or `0` for explicit shared degraded mode) alongside `AI_COMMENTARY_BATCH_SIZE` and an aligned `AI_COMMENTARY_BATCH_WAIT_MS` (e.g., `10500` ms for batch size `5` at `2000–2500` ms cadence). Monitor `ai_jobs` table growth when AI commentary is enabled under sustained quota exhaustion (~`38–47 MB/day` at `2.0s` / ~`30–38 MB/day` at `2.5s` for `DEFERRED_BACKLOG_PRESSURE` rows). Keep `AI_COMMENTARY_ENABLED=false` on free-tier keys outside bounded approved tests; continuous 24/7 commentary requires paid/higher-quota capacity (~`4.82M–5.57M TPD` / ~`8,229 RPD` extrapolated from Part 3 Groq benchmark at `2.5s`, batch `5`). Use `src/scripts/benchmark-commentary.ts` (`RUN_LIVE_AI_BENCHMARK=true`, max `3` requests) for approved model comparisons and `src/scripts/recover-ai-jobs.ts` (dry-run default) for bounded historical job recovery.
    - **F-09 Per-Process Ask Concurrency Guard:** `createAskConcurrencyGuard()` remains an in-memory per-process defense-in-depth cap. Across `N` backend replicas, one IP can hold up to `N × AI_ASK_MAX_CONCURRENT_PER_IP` in-flight Ask HTTP requests simultaneously before the shared Redis IP rate limiter (`AI_ASK_RATE_LIMIT_PER_IP_PER_MINUTE`) and global durable PostgreSQL AI budget (`DurableAiBudgetManager`) enforce strict global limits.
+
+---
+
+## 7. Production Docker Compose Operations (Phase 11.1)
+
+All production containers are defined in `docker-compose.prod.yml` under isolated project name `krikbuzz-live-prod-local`, separate volume `krikbuzz_prod_pg_data`, and internal bridge network `krikbuzz_prod_net`. Only `nginx` publishes a host port (`127.0.0.1:8080` locally).
+
+### Environment Setup & Credential Persistence
+```bash
+cp .env.production.example .env.production
+chmod 600 .env.production
+# Fill strong random values for POSTGRES_PASSWORD and JWT_SECRET (openssl rand -base64 48)
+```
+*(Actual `.env.production` files are excluded from both Git and `.dockerignore`.)*
+
+> **PostgreSQL Volume Credential Persistence:** PostgreSQL applies `POSTGRES_USER` and `POSTGRES_PASSWORD` **only when initializing an empty data volume**. Changing those variables in `.env.production` later does **not** change credentials inside an already-initialized `krikbuzz_prod_pg_data` volume.
+> - **Retaining credentials:** Store `.env.production` securely (mode `0600`, or in a secrets manager / encrypted backup outside Git) and reuse the exact same file on every restart.
+> - **Rotating PostgreSQL password safely:**
+>   1. Update the role password inside PostgreSQL: `docker compose -f docker-compose.prod.yml --env-file .env.production exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "ALTER USER \"<user>\" WITH PASSWORD '<new-strong-password>';"`
+>   2. Update `POSTGRES_PASSWORD` and `DATABASE_URL` in `.env.production`.
+>   3. Recreate `backend` (and `migrate` on next run): `docker compose -f docker-compose.prod.yml --env-file .env.production up -d --force-recreate backend`.
+> - **If temporary credentials are lost on a test volume:** Never reset or delete existing volumes (`down -v`). Instead, start a **separate** isolated Compose project name and volume with a fresh env file.
+
+### Build, Validate & Start
+```bash
+# Validate Compose configuration
+docker compose -f docker-compose.prod.yml --env-file .env.production config --quiet
+
+# Build all multi-stage images (migrator, backend runtime, nginx + frontend SPA)
+docker compose -f docker-compose.prod.yml --env-file .env.production build
+
+# Start stack (Postgres -> Redis -> one-shot migrate -> backend -> nginx)
+docker compose -f docker-compose.prod.yml --env-file .env.production up -d --wait
+
+# Inspect service health and exit code of one-shot migrate service
+docker compose -f docker-compose.prod.yml --env-file .env.production ps -a
+```
+
+### Migrations, Demo Initialization & Explicit Admin Creation
+- **Migrations:** Dedicated `migrate` target executes `prisma migrate deploy` once and exits `0`; backend replicas wait on `service_completed_successfully`. Never run `migrate dev`, `db push`, or `migrate reset` in production.
+- **Demo match:** Idempotently seeded on backend startup by `ensureMatchInitialized(prisma, 'demo')`.
+- **Explicit admin creation** (no default admin credentials exist):
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env.production exec \
+  -e ADMIN_EMAIL=admin@yourdomain.example \
+  -e ADMIN_NAME="Match Admin" \
+  -e ADMIN_PASSWORD='<strong-password>' \
+  backend node dist/scripts/init-admin.js
+```
+
+### Scaling, Logs, Restart & Safe Shutdown
+```bash
+# Scale backend horizontally to 2 replicas (Nginx dynamically resolves DNS via `resolve`)
+docker compose -f docker-compose.prod.yml --env-file .env.production up -d --scale backend=2 --wait
+
+# Follow logs per service
+docker compose -f docker-compose.prod.yml --env-file .env.production logs -f backend nginx
+
+# Restart individual services safely
+docker compose -f docker-compose.prod.yml --env-file .env.production restart backend
+docker compose -f docker-compose.prod.yml --env-file .env.production restart redis
+
+# Safe stop preserving krikbuzz_prod_pg_data (NEVER add -v on production!)
+docker compose -f docker-compose.prod.yml --env-file .env.production down
+```
+
+### Backups & Isolated Restore (`pg_dump -Fc` / `pg_restore`)
+A Docker volume alone is **not** a complete backup strategy. Use the provided scripts:
+```bash
+# Create timestamped mode-0600 custom-format dump under ./backups/ (ignored by Git)
+COMPOSE_FILE=docker-compose.prod.yml ENV_FILE=.env.production ./scripts/backup-db.sh
+
+# Restore into an isolated target database (refuses krikbuzz_dev, krikbuzz_test, and missing flag)
+COMPOSE_FILE=docker-compose.prod.yml ENV_FILE=.env.production ./scripts/restore-db.sh \
+  --file backups/krikbuzz_krikbuzz_prod_<TIMESTAMP>.dump \
+  --target-db krikbuzz_restore_verify \
+  --confirm-restore
+```
+For public production, copy encrypted dumps off-instance daily (e.g., private S3 bucket with lifecycle retention such as 7 daily / 4 weekly backups) and test restores periodically.
+
+### Updates & Rollback
+```bash
+# Update to a new image build / tag
+docker compose -f docker-compose.prod.yml --env-file .env.production build
+docker compose -f docker-compose.prod.yml --env-file .env.production up -d --wait
+
+# Roll back application image tag (keep prior tagged images before deploying!)
+docker tag krikbuzz-live-backend:prev krikbuzz-live-backend:local
+docker tag krikbuzz-live-nginx:prev krikbuzz-live-nginx:local
+docker compose -f docker-compose.prod.yml --env-file .env.production up -d --no-build backend nginx
+```
+> **Important:** Rolling back application images **does not** automatically reverse database migrations. Keep migrations backward-compatible (expand/contract) whenever possible, and take a verified `pg_dump -Fc` backup before applying breaking schema changes.
+
+### Future AWS EC2 & Public HTTPS Changes Required (Not Provisioned Yet)
+1. **EC2 & Security Group:** Launch Ubuntu Server 24.04 LTS (`t3.small`/`t4g.small` min, `20–30 GB` gp3 EBS). Inbound Security Group rules: `22` (your IP only), `80`, and `443`. Never expose `5432`, `6379`, or `4000`.
+2. **Domain & DNS:** Point `A` record (`krikbuzz.yourdomain.com`) to the EC2 Elastic IP.
+3. **Compose port & volume updates (`docker-compose.prod.yml`):**
+   - Change `nginx.ports` from `127.0.0.1:8080:80` to `80:80` and `443:443`.
+   - Mount Let's Encrypt certificates read-only (`./certbot/conf:/etc/letsencrypt:ro`) and ACME challenge webroot (`./certbot/www:/var/www/certbot:ro`).
+   - Add an optional `certbot` service/systemd timer renewing certificates and reloading Nginx (`nginx -s reload`).
+4. **Nginx TLS server block (`nginx/default.conf`):**
+   - Listen on `443 ssl http2;` with `server_name krikbuzz.yourdomain.com;`, `ssl_certificate /etc/letsencrypt/live/<domain>/fullchain.pem;`, and `ssl_certificate_key /etc/letsencrypt/live/<domain>/privkey.pem;`.
+   - On port `80`, serve `/.well-known/acme-challenge/` and return `301 https://$host$request_uri;` for all other routes.
+   - Uncomment `add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;` **only after** HTTPS works end-to-end.
+   - Tighten CSP `connect-src` from `'self' ws: wss:` to `'self' wss:`.
+   - Forward `X-Forwarded-Proto https;` (already wired via `$scheme`).
+5. **Production `.env.production` updates:**
+   - Set `WS_ALLOWED_ORIGINS=https://krikbuzz.yourdomain.com`.
+   - Keep `TRUST_PROXY=1`, `REDIS_ENABLED=true`, `REDIS_RATE_LIMIT_FAIL_OPEN=false`, `WS_RECONCILE_INTERVAL_MS=400`.
+   - Configure `VAPID_*` + `PUSH_ENABLED=true` once HTTPS is live (required for Web Push & voice Ask).
+   - Enable `AI_COMMENTARY_ENABLED=true` **only** once provider quota supports continuous load.
+6. **Operations:** Daily encrypted off-instance `pg_dump -Fc` backups, EBS snapshots, disk alerts (>75%), and external uptime checks on `https://krikbuzz.yourdomain.com/api/health`.

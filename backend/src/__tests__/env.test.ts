@@ -179,4 +179,20 @@ describe('parseEnv', () => {
       }),
     ).toThrow(/PG_POOL_CONNECTION_TIMEOUT_MS/);
   });
+
+  it('defaults WS_RECONCILE_INTERVAL_MS to 400ms and enforces 200..30000ms bounds', () => {
+    const defaults = parseEnv({
+      DATABASE_URL: 'postgresql://user:pass@localhost:5434/db',
+      JWT_SECRET: VALID_SECRET,
+    });
+    expect(defaults.wsReconcileIntervalMs).toBe(400);
+
+    expect(() =>
+      parseEnv({
+        DATABASE_URL: 'postgresql://user:pass@localhost:5434/db',
+        JWT_SECRET: VALID_SECRET,
+        WS_RECONCILE_INTERVAL_MS: '100',
+      }),
+    ).toThrow(/WS_RECONCILE_INTERVAL_MS/);
+  });
 });

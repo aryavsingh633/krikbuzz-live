@@ -11,7 +11,14 @@ build/
 .env.local
 .env.*.local
 .env.production
+.env.production.*
 !.env.example
+!.env.production.example
+
+# Local database backups & dumps (never commit)
+backups/
+*.dump
+*.sql.gz
 
 # Testing & coverage
 coverage/

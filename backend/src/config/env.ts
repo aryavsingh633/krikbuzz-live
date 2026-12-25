@@ -282,9 +282,11 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     120_000,
     errors,
   );
+  // 400ms keeps missed-Redis-notification recovery safely under the 1,000ms live SLA
+  // with negligible PK-lookup overhead (~2.5 queries/sec per replica).
   const wsReconcileIntervalMs = parsePositiveInt(
     raw.WS_RECONCILE_INTERVAL_MS,
-    1_000,
+    400,
     'WS_RECONCILE_INTERVAL_MS',
     200,
     30_000,
