@@ -7,6 +7,9 @@ import type {
 
 export const AUTH_REQUEST_TIMEOUT_MS = 10_000;
 
+// Wrapper ensures globalThis.fetch is never invoked with an invalid `this` receiver in browsers.
+const defaultFetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
+
 export class AuthApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -40,7 +43,7 @@ async function authFetch<T>(
   url: string,
   init: RequestInit,
   parse: (data: unknown) => T,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = defaultFetch,
   timeoutMs: number = AUTH_REQUEST_TIMEOUT_MS,
 ): Promise<T> {
   const controller = new AbortController();
@@ -104,7 +107,7 @@ function parseAuthResponse(data: unknown): AuthResponse {
 
 export function signupRequest(
   payload: SignupPayload,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = defaultFetch,
   signal?: AbortSignal,
 ): Promise<AuthResponse> {
   return authFetch(
@@ -117,7 +120,7 @@ export function signupRequest(
 
 export function loginRequest(
   payload: LoginPayload,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = defaultFetch,
   signal?: AbortSignal,
 ): Promise<AuthResponse> {
   return authFetch(
@@ -130,7 +133,7 @@ export function loginRequest(
 
 export function fetchMeRequest(
   token: string,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = defaultFetch,
   signal?: AbortSignal,
 ): Promise<PublicUser> {
   return authFetch(

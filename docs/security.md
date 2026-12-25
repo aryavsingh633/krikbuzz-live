@@ -99,7 +99,7 @@
 - **Credential & private-route exclusion:** Requests bearing an `Authorization` header are never cached even on allowlisted URLs. `/api/auth/*`, `/api/push/*`, `/predictions*`, `/chat*`, `/ask*`, `/simulate*`, `/leaderboard*`, `/balls*`, `/commentary*`, `/innings-summaries*`, `/ws`, and Vite dev/HMR assets are explicitly excluded from caching.
 - **Response integrity checks:** Only HTTP `200` `application/json` responses passing structural validation (`matchId`, finite `cycleNumber`, finite `lastSeq`, array `innings` / `matches`) are stored; HTML error pages, opaque responses, and malformed payloads are rejected.
 - **Monotonic snapshot protection:** Older delayed responses (`cycleNumber` or `lastSeq` below cached state) cannot overwrite newer persisted scorecards.
-- **Safe cache lifecycle & isolation:** `activate` deletes only obsolete `krikbuzz-shell-*` and superseded `krikbuzz-scorecards-*` caches; unrelated caches and active B1 push subscriptions are never cleared. JWTs remain strictly in React memory (never persisted in Cache Storage, `localStorage`, or `sessionStorage`).
+- **Safe cache lifecycle & isolation:** `activate` deletes only obsolete `krikbuzz-shell-*` and superseded `krikbuzz-scorecards-*` caches; unrelated caches and active B1 push subscriptions are never cleared. JWT sessions persist in `localStorage` (`krikbuzz.auth.session`) for reload survival (re-verified via uncached `GET /api/auth/me` on mount) and are never stored in Service Worker Cache Storage.
 - **HTTPS requirement:** Production installation, Service Workers, and Web Push require HTTPS secure contexts (`localhost` is treated as secure for local development only).
 
 ---

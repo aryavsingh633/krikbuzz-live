@@ -3,14 +3,31 @@ import { Link, Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { AppShell } from './AppShell';
 import { ShieldIcon } from './Icons';
+import { LoadingBlock } from './ui';
+
+function SessionLoadingView() {
+  return (
+    <AppShell maxWidth="md">
+      <section className="kb-card my-12 p-6" aria-busy="true" aria-live="polite">
+        <p className="mb-3 text-center text-sm font-medium text-slate-300">
+          Verifying your session…
+        </p>
+        <LoadingBlock label="Verifying authentication session" rows={2} />
+      </section>
+    </AppShell>
+  );
+}
 
 /**
  * Client-side route guard for UX convenience only.
  * Actual authentication and RBAC authorization are ALWAYS enforced by backend middleware.
  */
 export function RequireAuth({ children }: { children: ReactNode }) {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, isInitializing } = useAuth();
   const location = useLocation();
+  if (isInitializing) {
+    return <SessionLoadingView />;
+  }
   if (!isAuthenticated) {
     return <Navigate to="/login" replace state={{ from: location.pathname }} />;
   }
@@ -18,8 +35,11 @@ export function RequireAuth({ children }: { children: ReactNode }) {
 }
 
 export function RequireAdmin({ children }: { children: ReactNode }) {
-  const { isAuthenticated, user } = useAuth();
+  const { isAuthenticated, isInitializing, user } = useAuth();
   const location = useLocation();
+  if (isInitializing) {
+    return <SessionLoadingView />;
+  }
   if (!isAuthenticated) {
     return <Navigate to="/login" replace state={{ from: location.pathname }} />;
   }
