@@ -1,5 +1,7 @@
 import {
   AiProviderError,
+  estimateCommentaryBatchTokens,
+  isReasoningModelName,
   type AiClient,
   type AiQuotaController,
   type AiReservationSettleInput,
@@ -10,14 +12,16 @@ import {
   validateCommentaryFacts,
 } from './commentary.validation.js';
 
+// Compact system prompt (~290 chars vs legacy 626 chars -> ~54% fewer system prompt tokens).
+// Keys in <d>: s=seq, i=innings(if 2), o=over, bt=battingTeam, bw=bowlingTeam, b=batter, bl=bowler,
+// r=batRuns, x=extraType, xr=extraRuns, tr=totalRuns, bd=boundary, w=wicketType, dp=dismissed,
+// sc=scoreAfter, tg=target, il=0(illegal).
 const COMMENTARY_SYSTEM_PROMPT = [
-  'You are a concise, factual cricket live-feed commentator.',
-  'Generate EXACTLY ONE short commentary sentence (10-25 words) for each delivery object inside <deliveries>...</deliveries>.',
-  'Use ONLY the verified facts provided for that specific delivery.',
-  'NEVER invent shot directions, fielding positions (covers, mid-off, fine leg, slip, etc.), bowling speed, weather, crowd reactions, or unrecorded details.',
-  'Match runs, extras, wickets, batter, bowler, and scoreAfter EXACTLY.',
-  'Do NOT mention any player who is not in that delivery object.',
-  'Return ONLY JSON matching: {"commentaries":[{"seq":<integer>,"text":"<short grounded line>"}]}.',
+  'Cricket live-feed commentator: write 1 factual line (8-20 words) per ball in <d>.',
+  'Use only that ball object; never invent shots, fielders, speeds, weather, crowds, or extra players.',
+  'Match runs, extras, wickets, batter, bowler, score exactly.',
+  'Keys: s=seq,o=over,bt/bw=teams,b=batter,bl=bowler,r=batRuns,x=extra,xr=exRuns,tr=total,bd=4/6,w=wicket,dp=out,sc=score,tg=target,il=0(illegal).',
+  'Return JSON only: {"c":[{"s":int,"t":"line"}]}.',
 ].join('\n');
 
 const COMMENTARY_JSON_SCHEMA = {
@@ -28,17 +32,17 @@ const COMMENTARY_JSON_SCHEMA = {
     schema: {
       type: 'object',
       additionalProperties: false,
-      required: ['commentaries'],
+      required: ['c'],
       properties: {
-        commentaries: {
+        c: {
           type: 'array',
           items: {
             type: 'object',
             additionalProperties: false,
-            required: ['seq', 'text'],
+            required: ['s', 't'],
             properties: {
-              seq: { type: 'integer' },
-              text: { type: 'string' },
+              s: { type: 'integer' },
+              t: { type: 'string' },
             },
           },
         },
@@ -46,6 +50,38 @@ const COMMENTARY_JSON_SCHEMA = {
     },
   },
 };
+
+/**
+ * Builds the minimal immutable per-ball JSON object sent to the LLM, omitting default/constant
+ * fields (`extraType='NONE'`, `extraRuns=0`, `isLegal=true`, `innings=1`, `target=null`).
+ * The full `CommentaryJobPayload` remains intact in `ai_jobs.payload` for strict validation.
+ */
+export function buildCompactCommentaryInput(payload: ClaimedCommentaryJob['payload']): Record<string, string | number> {
+  const obj: Record<string, string | number> = {
+    s: payload.seq,
+    o: payload.overNotation,
+    bt: payload.battingTeamCode,
+    bw: payload.bowlingTeamCode,
+    b: payload.batter,
+    bl: payload.bowler,
+    r: payload.battingRuns,
+    sc: `${payload.scoreRunsAfter}/${payload.scoreWicketsAfter}`,
+  };
+  if (payload.inningsNumber !== 1) obj.i = payload.inningsNumber;
+  if (!payload.isLegal) obj.il = 0;
+  if (payload.extraType !== 'NONE') obj.x = payload.extraType;
+  if (payload.extraRuns > 0) obj.xr = payload.extraRuns;
+  if (payload.totalRuns !== payload.battingRuns) obj.tr = payload.totalRuns;
+  if (payload.isBoundary) obj.bd = 1;
+  if (payload.isWicket && payload.wicketType) {
+    obj.w = payload.wicketType;
+    if (payload.dismissedPlayer && payload.dismissedPlayer !== payload.batter) {
+      obj.dp = payload.dismissedPlayer;
+    }
+  }
+  if (payload.targetRuns !== null) obj.tg = payload.targetRuns;
+  return obj;
+}
 
 export interface CommentaryBatchResult {
   /** Validated grounded commentary keyed by ball seq. */
@@ -56,6 +92,13 @@ export interface CommentaryBatchResult {
   batchErrorCode: string | null;
   permanent: boolean;
   retryAfterMs: number | null;
+  /** Actual provider-reported token usage breakdown (when available). */
+  totalTokens?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  reasoningTokens?: number;
+  /** Duration of the external AI request in ms. */
+  generationLatencyMs?: number;
 }
 
 export interface CommentaryService {
@@ -71,7 +114,7 @@ export interface CreateCommentaryServiceOptions {
 
 /**
  * Generates grounded single- or multi-ball AI commentary outside any database transaction.
- * Accounts for reasoning tokens (e.g. Groq openai/gpt-oss-20b) when computing maxTokens.
+ * Accounts for compact prompt sizes and optional reasoning tokens (`openai/gpt-oss-*`).
  */
 export function createCommentaryService(
   options: CreateCommentaryServiceOptions,
@@ -91,8 +134,12 @@ export function createCommentaryService(
         };
       }
 
-      // Estimate tokens conservatively including low-effort reasoning headroom.
-      const estimatedTokens = 280 + jobs.length * 160;
+      const isReasoning = isReasoningModelName(model);
+      const estimatedTokens = estimateCommentaryBatchTokens(jobs.length, {
+        model,
+        compact: true,
+        isReasoningModel: isReasoning,
+      });
       const reservation = budget
         ? await budget.tryAcquireAsync('commentary', estimatedTokens, model)
         : null;
@@ -106,45 +153,26 @@ export function createCommentaryService(
         };
       }
 
-      const compactFacts = jobs.map(({ payload }) => ({
-        seq: payload.seq,
-        cycle: payload.cycleNumber,
-        innings: payload.inningsNumber,
-        over: payload.overNumber,
-        ballInOver: payload.ballInOver,
-        overNotation: payload.overNotation,
-        isLegal: payload.isLegal,
-        battingTeam: payload.battingTeamCode,
-        bowlingTeam: payload.bowlingTeamCode,
-        batter: payload.batter,
-        bowler: payload.bowler,
-        battingRuns: payload.battingRuns,
-        extraType: payload.extraType,
-        extraRuns: payload.extraRuns,
-        totalRuns: payload.totalRuns,
-        isBoundary: payload.isBoundary,
-        isWicket: payload.isWicket,
-        wicketType: payload.wicketType,
-        dismissedPlayer: payload.dismissedPlayer,
-        scoreAfter: `${payload.scoreRunsAfter}/${payload.scoreWicketsAfter}`,
-        targetRuns: payload.targetRuns,
-      }));
+      const compactFacts = jobs.map(({ payload }) => buildCompactCommentaryInput(payload));
+      const maxTokens = isReasoning
+        ? Math.min(4_096, 350 + jobs.length * 220)
+        : Math.min(2_048, 80 + jobs.length * 55);
 
       let settlement: AiReservationSettleInput = { outcome: 'UNKNOWN' };
+      const callStartMs = Date.now();
       try {
         const result = await client.completeChat({
           model,
           messages: [
             { role: 'system', content: COMMENTARY_SYSTEM_PROMPT },
-            { role: 'user', content: `<deliveries>${JSON.stringify(compactFacts)}</deliveries>` },
+            { role: 'user', content: `<d>${JSON.stringify(compactFacts)}</d>` },
           ],
           temperature: 0.2,
-          // Accommodates both low-effort reasoning tokens (e.g. Groq openai/gpt-oss-20b)
-          // and full multi-ball structured JSON output without mid-JSON truncation.
-          maxTokens: Math.min(2_048, 350 + jobs.length * 220),
+          maxTokens,
           timeoutMs,
           responseFormat: COMMENTARY_JSON_SCHEMA,
         });
+        const generationLatencyMs = Date.now() - callStartMs;
         settlement = {
           outcome: 'SUCCEEDED',
           actualTokens: result.totalTokens,
@@ -175,8 +203,14 @@ export function createCommentaryService(
           batchErrorCode: null,
           permanent: false,
           retryAfterMs: null,
+          totalTokens: result.totalTokens,
+          inputTokens: result.inputTokens,
+          outputTokens: result.outputTokens,
+          reasoningTokens: result.reasoningTokens,
+          generationLatencyMs,
         };
       } catch (err) {
+        const generationLatencyMs = Date.now() - callStartMs;
         if (err instanceof AiProviderError) {
           const isUnknown =
             err.code === 'AI_TIMEOUT' || err.code === 'AI_NETWORK_ERROR';
@@ -202,6 +236,7 @@ export function createCommentaryService(
             batchErrorCode: err.code,
             permanent,
             retryAfterMs: err.retryAfterMs,
+            generationLatencyMs,
           };
         }
 
@@ -212,6 +247,7 @@ export function createCommentaryService(
           batchErrorCode: 'UNEXPECTED_ERROR',
           permanent: false,
           retryAfterMs: null,
+          generationLatencyMs,
         };
       } finally {
         if (reservation?.allowed) {

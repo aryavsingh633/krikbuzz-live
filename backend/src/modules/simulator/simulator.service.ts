@@ -226,7 +226,7 @@ export class SimulatorService {
             if (!enqueued && Date.now() - this.lastBacklogWarnMs > 30_000) {
               this.lastBacklogWarnMs = Date.now();
               console.warn(
-                `[simulator] Commentary job skipped due to backlog cap (match=${this.matchId}, seq=${safeSeq}, maxPendingBacklog=${this.commentaryOptions.maxPendingBacklog})`,
+                `[simulator] Commentary job durably deferred due to active backlog cap (match=${this.matchId}, seq=${safeSeq}, maxPendingBacklog=${this.commentaryOptions.maxPendingBacklog})`,
               );
             }
           }

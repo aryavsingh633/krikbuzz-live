@@ -127,4 +127,80 @@ describe('shared AiBudgetManager quota & interactive reservation', () => {
     if (a1.allowed) a1.reservation.release(300);
     expect(budget.snapshot().tokensLastDay).toBe(800);
   });
+
+  it('enforces strict interactive concurrency/TPM/summary fairness without silently violating promised reservations', () => {
+    const budget = new AiBudgetManager({
+      provider: 'groq',
+      maxRequestsPerMinute: 100,
+      maxRequestsPerDay: 1_000,
+      maxTokensPerMinute: 1_000,
+      maxTokensPerDay: 10_000,
+      maxConcurrent: 2,
+      interactiveReservedRpm: 0,
+      interactiveReservedRpd: 0,
+      interactiveReservedTpm: 400,
+      interactiveReservedConcurrent: 1,
+      summaryReservedBackgroundTpm: 150,
+      summaryReservedBackgroundTpd: 2_000,
+    });
+
+    // Background summary takes 1 slot; second background call blocked by interactive concurrency reserve!
+    const s1 = budget.tryAcquire('innings_summary', 450);
+    expect(s1.allowed).toBe(true);
+    const cBlockedConc = budget.tryAcquire('commentary', 100);
+    expect(cBlockedConc.allowed).toBe(false);
+    if (!cBlockedConc.allowed) expect(cBlockedConc.reason).toBe('CONCURRENCY_LIMIT');
+
+    // Interactive Ask CAN use the reserved concurrency slot immediately!
+    const ask1 = budget.tryAcquire('ask', 200);
+    expect(ask1.allowed).toBe(true);
+    if (s1.allowed) s1.reservation.release(400);
+    if (ask1.allowed) ask1.reservation.release(50);
+
+    // Total TPM used = 450; commentary cap = 1000 - 400 - 150 = 450 -> commentary blocked while summary STILL fits (cap = 600)!
+    expect(budget.tryAcquire('commentary', 50).allowed).toBe(false);
+    const s2 = budget.tryAcquire('innings_summary', 100);
+    expect(s2.allowed).toBe(true);
+    if (s2.allowed) s2.reservation.release(100);
+    // Summary also blocked above background TPM cap (550 + 100 > 600).
+    expect(budget.tryAcquire('innings_summary', 100).allowed).toBe(false);
+
+    // Interactive moderation still succeeds inside reserved 400 TPM!
+    const m1 = budget.tryAcquire('moderation', 250);
+    expect(m1.allowed).toBe(true);
+    if (m1.allowed) m1.reservation.release(250);
+
+    // Strict reservation policy: maxConcurrent=1 with interactiveReservedConcurrent=1 MUST keep
+    // that 1 slot reserved for interactive (never silently clamp background concurrency to 1!).
+    const strictSingle = new AiBudgetManager({
+      provider: 'groq',
+      maxRequestsPerMinute: 10,
+      maxRequestsPerDay: 100,
+      maxTokensPerMinute: 10_000,
+      maxConcurrent: 1,
+      interactiveReservedRpm: 0,
+      interactiveReservedRpd: 0,
+      interactiveReservedConcurrent: 1,
+    });
+    expect(strictSingle.tryAcquire('commentary', 100).allowed).toBe(false);
+    expect(strictSingle.tryAcquire('innings_summary', 100).allowed).toBe(false);
+    const strictInt = strictSingle.tryAcquire('ask', 100);
+    expect(strictInt.allowed).toBe(true);
+    if (strictInt.allowed) strictInt.reservation.release(100);
+
+    // Explicit shared single-slot degraded mode (interactiveReservedConcurrent=0) permits background.
+    const sharedSingle = new AiBudgetManager({
+      provider: 'groq',
+      maxRequestsPerMinute: 10,
+      maxRequestsPerDay: 100,
+      maxTokensPerMinute: 10_000,
+      maxConcurrent: 1,
+      interactiveReservedRpm: 0,
+      interactiveReservedRpd: 0,
+      interactiveReservedConcurrent: 0,
+    });
+    const bgShared = sharedSingle.tryAcquire('commentary', 100);
+    expect(bgShared.allowed).toBe(true);
+    if (bgShared.allowed) bgShared.reservation.release(100);
+  });
 });

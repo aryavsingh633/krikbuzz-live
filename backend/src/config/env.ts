@@ -51,7 +51,9 @@ export interface AppEnv {
   aiGlobalMaxConcurrent: number;
   aiInteractiveReservedRpm: number;
   aiInteractiveReservedRpd: number;
+  aiInteractiveReservedTpm: number;
   aiInteractiveReservedTpd: number;
+  aiInteractiveReservedConcurrent: number;
   aiCommentaryEnabled: boolean;
   aiCommentaryBatchSize: number;
   aiCommentaryBatchWaitMs: number;
@@ -498,6 +500,14 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     1_000_000,
     errors,
   );
+  const aiInteractiveReservedTpm = parsePositiveInt(
+    raw.AI_INTERACTIVE_RESERVED_TPM,
+    aiProvider === 'groq' ? 1_500 : 15_000,
+    'AI_INTERACTIVE_RESERVED_TPM',
+    0,
+    10_000_000,
+    errors,
+  );
   const aiInteractiveReservedTpd = parsePositiveInt(
     raw.AI_INTERACTIVE_RESERVED_TPD,
     aiProvider === 'groq' ? 40_000 : 500_000,
@@ -506,6 +516,22 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     50_000_000,
     errors,
   );
+  const aiInteractiveReservedConcurrent = parsePositiveInt(
+    raw.AI_INTERACTIVE_RESERVED_CONCURRENT,
+    aiProvider === 'groq' ? 1 : 2,
+    'AI_INTERACTIVE_RESERVED_CONCURRENT',
+    0,
+    50,
+    errors,
+  );
+  if (
+    aiInteractiveReservedConcurrent > 0 &&
+    aiInteractiveReservedConcurrent >= aiGlobalMaxConcurrent
+  ) {
+    errors.push(
+      `AI_INTERACTIVE_RESERVED_CONCURRENT (${aiInteractiveReservedConcurrent}) must be strictly less than AI_GLOBAL_MAX_CONCURRENT (${aiGlobalMaxConcurrent}) so at least 1 slot remains for background work (or set AI_INTERACTIVE_RESERVED_CONCURRENT=0 for shared degraded mode)`,
+    );
+  }
 
   const rawCommentaryEnabled = (raw.AI_COMMENTARY_ENABLED ?? 'false').trim().toLowerCase();
   if (rawCommentaryEnabled !== 'true' && rawCommentaryEnabled !== 'false') {
@@ -519,15 +545,15 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     5,
     'AI_COMMENTARY_BATCH_SIZE',
     1,
-    10,
+    20,
     errors,
   );
   const aiCommentaryBatchWaitMs = parsePositiveInt(
     raw.AI_COMMENTARY_BATCH_WAIT_MS,
-    2_500,
+    10_500,
     'AI_COMMENTARY_BATCH_WAIT_MS',
     200,
-    30_000,
+    60_000,
     errors,
   );
   const aiCommentaryMaxConcurrent = parsePositiveInt(
@@ -812,7 +838,9 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     aiGlobalMaxConcurrent,
     aiInteractiveReservedRpm,
     aiInteractiveReservedRpd,
+    aiInteractiveReservedTpm,
     aiInteractiveReservedTpd,
+    aiInteractiveReservedConcurrent,
     aiCommentaryEnabled,
     aiCommentaryBatchSize,
     aiCommentaryBatchWaitMs,

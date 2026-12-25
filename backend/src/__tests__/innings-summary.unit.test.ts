@@ -398,7 +398,7 @@ describe('Phase 12.2 (G2) — Innings Summary Context, Validation & Envelope Tes
     expect(cap.supportsContinuousCoverage).toBe(false);
   });
 
-  it('enforces strict 3-tier quota priority (interactive > innings_summary > commentary)', () => {
+  it('enforces strict interactive reserve isolation from BOTH commentary and innings summaries plus background fairness', () => {
     const budget = new AiBudgetManager({
       provider: 'groq',
       maxRequestsPerMinute: 6,
@@ -406,17 +406,19 @@ describe('Phase 12.2 (G2) — Innings Summary Context, Validation & Envelope Tes
       maxTokensPerMinute: 20_000,
       maxTokensPerDay: 200_000,
       maxConcurrent: 10,
-      interactiveReservedRpm: 4, // commentary cap=2, summary cap=4, interactive cap=6
+      interactiveReservedRpm: 2, // strictly protected for moderation + ask (slots 5..6)
       interactiveReservedRpd: 20,
       interactiveReservedTpd: 40_000,
+      summaryReservedBackgroundRpm: 2, // commentary capped at 6 - 2 - 2 = 2; summary capped at 6 - 2 = 4
     });
 
-    // Commentary fills slots 1..2, then blocked at slot 3 (leaves 4 RPM for summaries + interactive).
+    // Commentary fills slots 1..2, then blocked at slot 3 (leaves room for summaries + interactive).
     expect(budget.tryAcquire('commentary', 100).allowed).toBe(true);
     expect(budget.tryAcquire('commentary', 100).allowed).toBe(true);
     expect(budget.tryAcquire('commentary', 100).allowed).toBe(false);
 
-    // Innings summaries can use slots 3..4, then blocked at slot 5 (protects 2 RPM strictly for interactive!).
+    // Innings summaries can use slots 3..4 (remaining background pool), then blocked at slot 5
+    // so the interactive reserve (slots 5..6) is NEVER consumed by summaries!
     expect(budget.tryAcquire('innings_summary', 100).allowed).toBe(true);
     expect(budget.tryAcquire('innings_summary', 100).allowed).toBe(true);
     expect(budget.tryAcquire('innings_summary', 100).allowed).toBe(false);
@@ -425,6 +427,227 @@ describe('Phase 12.2 (G2) — Innings Summary Context, Validation & Envelope Tes
     expect(budget.tryAcquire('moderation', 100).allowed).toBe(true);
     expect(budget.tryAcquire('ask', 100).allowed).toBe(true);
     expect(budget.tryAcquire('ask', 100).allowed).toBe(false);
+  });
+
+  it('reproduces and passes all 6 historical summary validation scenarios without global allowlist loosening', () => {
+    // 1. Cycle 55 inn 2: 102 legal balls = 17.0 overs (valid "in 17 overs", invalid "17 wickets").
+    const c55i2 = buildSampleContext({
+      inningsNumber: 2,
+      maxOvers: 20,
+      totalRuns: 179,
+      wickets: 10,
+      legalBalls: 102,
+      targetRuns: 227,
+    });
+    expect(
+      parseAndValidateInningsSummary(
+        JSON.stringify({
+          highlights: [
+            { factId: 'INNINGS_TOTAL', title: 'All out in 17 overs', description: 'IND finished on 179/10 in 17 overs chasing target of 227.' },
+            { factId: 'BOUNDARIES', title: 'Boundary tally', description: 'IND hit 1 four and 1 six during the innings.' },
+            { factId: 'EXTRAS', title: 'Extras conceded', description: 'AUS conceded 1 extra including 1 wide.' },
+          ],
+        }),
+        c55i2,
+      ).valid,
+    ).toBe(true);
+    // Contextual guard: "17 wickets" must STILL fail!
+    expect(
+      parseAndValidateInningsSummary(
+        JSON.stringify({
+          highlights: [
+            { factId: 'INNINGS_TOTAL', title: 'Bad wickets', description: 'IND lost 17 wickets reaching 179/10.' },
+            { factId: 'BOUNDARIES', title: 'Boundary tally', description: 'IND hit 1 four and 1 six.' },
+            { factId: 'EXTRAS', title: 'Extras conceded', description: 'AUS conceded 1 extra.' },
+          ],
+        }),
+        c55i2,
+      ).valid,
+    ).toBe(false);
+
+    // 2. Cycle 50 inn 2: 84 legal balls = 14.0 overs (valid "in 14 overs", invalid "14 runs").
+    const c50i2 = buildSampleContext({
+      inningsNumber: 2,
+      maxOvers: 20,
+      totalRuns: 113,
+      wickets: 6,
+      legalBalls: 84,
+      targetRuns: 113,
+    });
+    expect(
+      parseAndValidateInningsSummary(
+        JSON.stringify({
+          highlights: [
+            { factId: 'INNINGS_TOTAL', title: 'Finished in 14 overs', description: 'IND ended on 113/6 in 14 overs against AUS.' },
+            { factId: 'BOUNDARIES', title: 'Boundary tally', description: 'IND hit 1 four and 1 six.' },
+            { factId: 'EXTRAS', title: 'Extras conceded', description: 'AUS conceded 1 extra.' },
+          ],
+        }),
+        c50i2,
+      ).valid,
+    ).toBe(true);
+    expect(
+      parseAndValidateInningsSummary(
+        JSON.stringify({
+          highlights: [
+            { factId: 'INNINGS_TOTAL', title: 'Bad runs', description: 'IND posted 14 runs in total on 113/6.' },
+            { factId: 'BOUNDARIES', title: 'Boundary tally', description: 'IND hit 1 four and 1 six.' },
+            { factId: 'EXTRAS', title: 'Extras conceded', description: 'AUS conceded 1 extra.' },
+          ],
+        }),
+        c50i2,
+      ).valid,
+    ).toBe(false);
+
+    // 3 & 4. Cycle 45 inn 2 (K. Yadav 2/14 in 18b = 3.0 ov) & Cycle 55 inn 1 (J. Hazlewood 4/21 in 18b = 3.0 ov).
+    const threeOverBowlerDeliveries: InningsSummaryDeliveryInput[] = Array.from({ length: 18 }, (_, i) => ({
+      seq: i + 1,
+      overNumber: Math.floor(i / 6) + 1,
+      isLegal: true,
+      batterId: 'p1',
+      batterName: 'Rohit Sharma',
+      bowlerId: 'b1',
+      bowlerName: 'K. Yadav',
+      battingRuns: i === 0 ? 4 : i === 1 ? 6 : i === 2 ? 4 : 0,
+      extraType: 'NONE' as const,
+      extraRuns: 0,
+      wideRuns: 0,
+      noBallRuns: 0,
+      totalRuns: i === 0 ? 4 : i === 1 ? 6 : i === 2 ? 4 : 0,
+      isBoundary: i === 0 || i === 2 || i === 1,
+      isWicket: i === 3 || i === 4,
+      wicketType: i === 3 || i === 4 ? 'BOWLED' : null,
+      dismissedPlayerId: i === 3 || i === 4 ? 'p1' : null,
+    }));
+    const c45i2 = buildSampleContext({
+      inningsNumber: 2,
+      maxOvers: 20,
+      totalRuns: 172,
+      wickets: 5,
+      legalBalls: 120,
+      targetRuns: 249,
+      deliveries: threeOverBowlerDeliveries,
+      allPlayerNames: ['Rohit Sharma', 'K. Yadav'],
+    });
+    expect(
+      parseAndValidateInningsSummary(
+        JSON.stringify({
+          highlights: [
+            { factId: 'INNINGS_TOTAL', title: 'IND total', description: 'IND made 172/5 in 20 overs chasing target of 249.' },
+            { factId: 'BEST_BOWLER', title: 'Yadav takes 2', description: 'K. Yadav returned 2/14 in 3 overs for AUS.' },
+            { factId: 'EXTRAS', title: 'Extras', description: 'AUS conceded 1 extra including 1 wide.' },
+          ],
+        }),
+        c45i2,
+      ).valid,
+    ).toBe(true);
+    // Contextual guard: "3 wickets" for a 2-wicket bowler who bowled 3.0 overs must STILL fail!
+    expect(
+      parseAndValidateInningsSummary(
+        JSON.stringify({
+          highlights: [
+            { factId: 'INNINGS_TOTAL', title: 'IND total', description: 'IND made 172/5 in 20 overs.' },
+            { factId: 'BEST_BOWLER', title: 'Bad wickets', description: 'K. Yadav claimed 3 wickets in 3 overs.' },
+            { factId: 'EXTRAS', title: 'Extras', description: 'AUS conceded 1 extra.' },
+          ],
+        }),
+        c45i2,
+      ).valid,
+    ).toBe(false);
+
+    // 5. Cycle 42 inn 2: target 188 in INNINGS_TOTAL is allowed in target phrasing, rejected as score.
+    const c42i2 = buildSampleContext({
+      inningsNumber: 2,
+      maxOvers: 20,
+      totalRuns: 190,
+      wickets: 6,
+      legalBalls: 116,
+      targetRuns: 188,
+    });
+    expect(
+      parseAndValidateInningsSummary(
+        JSON.stringify({
+          highlights: [
+            { factId: 'INNINGS_TOTAL', title: 'Target chased', description: 'IND reached 190/6 in 19.2 overs chasing target of 188.' },
+            { factId: 'BOUNDARIES', title: 'Boundary tally', description: 'IND hit 1 four and 1 six.' },
+            { factId: 'EXTRAS', title: 'Extras', description: 'AUS conceded 1 extra.' },
+          ],
+        }),
+        c42i2,
+      ).valid,
+    ).toBe(true);
+    // Target 188 rejected when used as score, wrong target 189 rejected!
+    expect(
+      parseAndValidateInningsSummary(
+        JSON.stringify({
+          highlights: [
+            { factId: 'INNINGS_TOTAL', title: 'Wrong target', description: 'IND reached 190/6 chasing target of 189.' },
+            { factId: 'BOUNDARIES', title: 'Boundary tally', description: 'IND hit 1 four and 1 six.' },
+            { factId: 'EXTRAS', title: 'Extras', description: 'AUS conceded 1 extra.' },
+          ],
+        }),
+        c42i2,
+      ).valid,
+    ).toBe(false);
+    // Incomplete over (19.2 = 116 balls): bare "in 19 overs" rejected, "19 overs and 2 balls" accepted!
+    expect(
+      parseAndValidateInningsSummary(
+        JSON.stringify({
+          highlights: [
+            { factId: 'INNINGS_TOTAL', title: 'Rounded down', description: 'IND reached 190/6 in 19 overs.' },
+            { factId: 'BOUNDARIES', title: 'Boundary tally', description: 'IND hit 1 four and 1 six.' },
+            { factId: 'EXTRAS', title: 'Extras', description: 'AUS conceded 1 extra.' },
+          ],
+        }),
+        c42i2,
+      ).valid,
+    ).toBe(false);
+    expect(
+      parseAndValidateInningsSummary(
+        JSON.stringify({
+          highlights: [
+            { factId: 'INNINGS_TOTAL', title: 'Exact balls', description: 'IND reached 190/6 in 19 overs and 2 balls.' },
+            { factId: 'BOUNDARIES', title: 'Boundary tally', description: 'IND hit 1 four and 1 six.' },
+            { factId: 'EXTRAS', title: 'Extras', description: 'AUS conceded 1 extra.' },
+          ],
+        }),
+        c42i2,
+      ).valid,
+    ).toBe(true);
+
+    // 6. Cycle 40 inn 2: BEST_OVER still rejects speculative term ("turning point") while accepting facts.
+    const c40i2 = buildSampleContext({
+      inningsNumber: 2,
+      maxOvers: 20,
+      totalRuns: 160,
+      wickets: 6,
+      legalBalls: 92,
+      targetRuns: 155,
+    });
+    expect(
+      parseAndValidateInningsSummary(
+        JSON.stringify({
+          highlights: [
+            { factId: 'BEST_OVER', title: 'Big over', description: 'Over 1 produced 14 runs as the turning point.' },
+            { factId: 'BOUNDARIES', title: 'Boundaries', description: 'IND hit 1 four and 1 six.' },
+            { factId: 'EXTRAS', title: 'Extras', description: 'AUS conceded 1 extra.' },
+          ],
+        }),
+        c40i2,
+      ).valid,
+    ).toBe(false);
+    expect(
+      parseAndValidateInningsSummary(
+        JSON.stringify({
+          highlights: [
+            { factId: 'BEST_OVER', title: 'Over 1 high score', description: 'Over 1 produced 14 runs with 1 wicket.' },
+            { factId: 'BOUNDARIES', title: 'Boundaries', description: 'IND hit 1 four and 1 six.' },
+            { factId: 'EXTRAS', title: 'Extras', description: 'AUS conceded 1 extra.' },
+          ],
+        }),
+        c40i2,
+      ).valid,
+    ).toBe(true);
   });
 
   it('blocks adversarial non-numeric claims, wrong teams, factLine contradictions, and paraphrases; allows valid Innings 1 target', () => {

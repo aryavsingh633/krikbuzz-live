@@ -291,3 +291,11 @@ Because Redis is not introduced until G1, single-leader coordination uses Postgr
 - **Single-session lifecycle:** `SpeechRecognitionController` enforces one active session at a time, monotonic `sessionId` fencing to discard late events after cancellation/unmount, index-based final-transcript deduplication, a bounded 30-second timeout, and zero auto-restart.
 - **Explicit confirmation & Ask API reuse:** Completed transcripts populate the editable input in `AskMatchPanel.tsx` and never auto-submit. Confirmed text uses the exact existing `POST /api/matches/:id/ask` pipeline (same grounding, rate limits, and durable AI quota ledger).
 - **Mutually exclusive echo protection:** Starting voice input cancels any active TTS playback, and starting answer playback cancels active recognition. Playback stops and recognition cancels automatically on unmount, Ask tab switch (`active === false`), match change, logout, or going offline.
+
+---
+
+## 10. AI Capacity Hardening (Post-B3 Optimization)
+- **Atomic multi-instance commentary batching:** `claimReadyCommentaryBatchAtomic()` evaluates batch readiness (`batchSize` / `batchWaitMs` / expired leases) and claims atomically inside a short PostgreSQL advisory-locked transaction (`ai_comm_batch:<matchId>`), preventing dual-instance workers from splitting one ready batch into partial LLM calls.
+- **Zero silent commentary loss:** `reconcileMissingCommentaryJobs()` runs on a bounded periodic schedule inside `AiCommentaryWorker`, recovering deliveries skipped under `maxPendingBacklog` strictly within the `eligibleSince` window without modifying the database schema or touching disabled-era history.
+- **Strict interactive quota isolation:** Both `commentary` and `innings_summary` yield 100% of `interactiveReserved*` (`RPM`, `RPD`, `TPM`, `TPD`, `concurrent`) in `AiBudgetManager` and `DurableAiBudgetManager`, protecting Ask the Match and chat moderation even under heavy background load.
+- **Safe historical recovery:** `backend/src/modules/commentary/ai-job.recovery.ts` + CLI `backend/src/scripts/recover-ai-jobs.ts` classify `quota`, `validation`, `expired`, and `permanent` failures without deleting data or overwriting canonical outputs.

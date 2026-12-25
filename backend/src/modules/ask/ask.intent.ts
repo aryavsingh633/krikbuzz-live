@@ -1,6 +1,7 @@
 import { assertAllowedKeys, isPlainObject } from '../../utils/validators.js';
 import {
   AiProviderError,
+  CALIBRATED_ASK_ESTIMATED_TOKENS,
   parseModelJsonObject,
   type AiClient,
   type AiQuotaController,
@@ -101,7 +102,7 @@ export function createAskIntentClassifier(options: {
   return {
     async classify(question: string): Promise<AskClassifiedIntent> {
       const reservation = options.budget
-        ? await options.budget.tryAcquireAsync('ask', 380, options.model)
+        ? await options.budget.tryAcquireAsync('ask', CALIBRATED_ASK_ESTIMATED_TOKENS, options.model)
         : null;
       if (reservation && !reservation.allowed) {
         throw new AiProviderError('AI_RATE_LIMITED', 'Shared AI budget exhausted', {

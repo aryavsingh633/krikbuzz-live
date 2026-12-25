@@ -1,5 +1,6 @@
 import {
   AiProviderError,
+  CALIBRATED_SUMMARY_ESTIMATED_TOKENS,
   type AiClient,
   type AiQuotaController,
   type AiReservationSettleInput,
@@ -88,7 +89,7 @@ export function createInningsSummaryService(
 
   return {
     async generateSummary(context): Promise<InningsSummaryGenerationResult> {
-      const estimatedTokens = 1_100;
+      const estimatedTokens = CALIBRATED_SUMMARY_ESTIMATED_TOKENS;
       const reservation = budget
         ? await budget.tryAcquireAsync('innings_summary', estimatedTokens, model)
         : null;

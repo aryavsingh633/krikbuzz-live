@@ -38,8 +38,10 @@ export interface CommentaryFactCheckResult {
 }
 
 /**
- * Extracts and validates the batch commentary JSON envelope strictly:
- * `{ "commentaries": [{ "seq": integer, "text": string }] }`
+ * Extracts and validates the batch commentary JSON envelope strictly.
+ * Supports BOTH:
+ * - Compact token-saving shape: `{ "c": [{ "s": integer, "t": string }] }`
+ * - Legacy explicit shape:      `{ "commentaries": [{ "seq": integer, "text": string }] }`
  * Rejects unknown sequence numbers, duplicates, empty/oversized strings, and extra keys.
  */
 export function parseCommentaryBatchResponse(
@@ -51,8 +53,9 @@ export function parseCommentaryBatchResponse(
   invalidSeqs: Set<number>;
 } {
   const root = parseModelJsonObject(rawContent, provider);
+  const isCompact = 'c' in root && !('commentaries' in root);
   try {
-    assertAllowedKeys(root, new Set(['commentaries']));
+    assertAllowedKeys(root, new Set([isCompact ? 'c' : 'commentaries']));
   } catch {
     throw new AiProviderError('AI_INVALID_RESPONSE', 'Commentary envelope has unexpected keys', {
       provider,
@@ -60,7 +63,7 @@ export function parseCommentaryBatchResponse(
     });
   }
 
-  const list = root.commentaries;
+  const list = isCompact ? root.c : root.commentaries;
   if (!Array.isArray(list)) {
     throw new AiProviderError('AI_INVALID_RESPONSE', 'Missing commentaries array', {
       provider,
@@ -70,28 +73,33 @@ export function parseCommentaryBatchResponse(
 
   const accepted = new Map<number, string>();
   const duplicates = new Set<number>();
+  const seqKey = isCompact ? 's' : 'seq';
+  const textKey = isCompact ? 't' : 'text';
+  const allowedItemKeys = new Set([seqKey, textKey]);
 
   for (const item of list) {
     if (!isPlainObject(item)) continue;
     try {
-      assertAllowedKeys(item, new Set(['seq', 'text']));
+      assertAllowedKeys(item, allowedItemKeys);
     } catch {
       continue;
     }
-    if (typeof item.seq !== 'number' || !Number.isSafeInteger(item.seq)) continue;
-    if (!expectedSeqs.has(item.seq)) continue; // Ignore unknown seqs strictly.
-    if (typeof item.text !== 'string') continue;
-    if (CONTROL_CHAR_REGEX.test(item.text)) continue;
+    const rawSeq = item[seqKey];
+    const rawText = item[textKey];
+    if (typeof rawSeq !== 'number' || !Number.isSafeInteger(rawSeq)) continue;
+    if (!expectedSeqs.has(rawSeq)) continue; // Ignore unknown seqs strictly.
+    if (typeof rawText !== 'string') continue;
+    if (CONTROL_CHAR_REGEX.test(rawText)) continue;
 
-    const trimmed = item.text.trim();
+    const trimmed = rawText.trim();
     const len = Array.from(trimmed).length;
     if (len < 3 || len > MAX_COMMENTARY_LENGTH) continue;
 
-    if (accepted.has(item.seq)) {
-      duplicates.add(item.seq);
+    if (accepted.has(rawSeq)) {
+      duplicates.add(rawSeq);
       continue;
     }
-    accepted.set(item.seq, trimmed);
+    accepted.set(rawSeq, trimmed);
   }
 
   // Drop duplicated seqs completely so ambiguous outputs never persist.

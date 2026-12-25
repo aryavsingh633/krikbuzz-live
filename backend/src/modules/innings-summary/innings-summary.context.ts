@@ -325,6 +325,8 @@ export function buildInningsSummaryContext(
 
   // Fact 1: Innings final total (always available).
   const rrText = runRate !== null ? ` (RR ${runRate.toFixed(2)})` : '';
+  const inningsCompletedOvers = Math.floor(input.legalBalls / 6);
+  const inningsRemainingBalls = input.legalBalls % 6;
   allowlistedFacts.push({
     factId: 'INNINGS_TOTAL',
     category: 'innings_total',
@@ -336,11 +338,17 @@ export function buildInningsSummaryContext(
       input.totalRuns,
       input.wickets,
       input.legalBalls,
-      input.maxOvers,
       runRate,
     ]),
     allowedOvers: [overs, `${input.maxOvers}.0`],
     allowedFigures: [`${input.totalRuns}/${input.wickets}`],
+    // Exact contextual values: prevents "17" (from 17.0 overs) or "188" (innings-2 target)
+    // from leaking into run/wicket counts while allowing accurate natural phrasing.
+    expectedCompletedOvers: inningsCompletedOvers,
+    expectedRemainingBalls: inningsRemainingBalls,
+    expectedMaxOvers: input.maxOvers,
+    expectedTargetRuns:
+      input.inningsNumber === 1 ? input.totalRuns + 1 : input.targetRuns,
   });
 
   // Fact 2: Chase outcome (2nd innings only).
@@ -358,10 +366,13 @@ export function buildInningsSummaryContext(
         input.wickets,
         marginNumber,
         input.legalBalls,
-        overs !== '' ? Number(overs.split('.')[0]) : null,
       ]),
       allowedOvers: [overs],
       allowedFigures: [`${input.totalRuns}/${input.wickets}`],
+      expectedCompletedOvers: inningsCompletedOvers,
+      expectedRemainingBalls: inningsRemainingBalls,
+      expectedMaxOvers: input.maxOvers,
+      expectedTargetRuns: input.targetRuns,
     });
   }
 
@@ -410,6 +421,10 @@ export function buildInningsSummaryContext(
       ]),
       allowedOvers: [bestBowler.overs],
       allowedFigures: [`${bestBowler.wickets}/${bestBowler.runsConceded}`],
+      // Exact bowler-specific over components (keeps completed overs out of general allowedNumbers
+      // so "3 overs" passes for 18 legal balls while "3 wickets" still fails for a 2-wicket haul).
+      expectedCompletedOvers: Math.floor(bestBowler.legalBalls / 6),
+      expectedRemainingBalls: bestBowler.legalBalls % 6,
     });
   }
 

@@ -13,7 +13,14 @@ export interface AiBudgetConfig {
   /** Capacity reserved strictly for interactive features (moderation & Ask the Match). */
   readonly interactiveReservedRpm: number;
   readonly interactiveReservedRpd: number;
+  readonly interactiveReservedTpm?: number;
   readonly interactiveReservedTpd?: number;
+  readonly interactiveReservedConcurrent?: number;
+  /** Optional background RPM/RPD/TPM/TPD cushion kept free by commentary so innings summaries are never starved. */
+  readonly summaryReservedBackgroundRpm?: number;
+  readonly summaryReservedBackgroundRpd?: number;
+  readonly summaryReservedBackgroundTpm?: number;
+  readonly summaryReservedBackgroundTpd?: number;
   /** Optional per-feature RPM ceilings. */
   readonly featureMaxRpm?: Partial<Record<AiFeature, number>>;
 }
@@ -47,9 +54,63 @@ export interface AiQuotaController {
   snapshotAsync(): Promise<AiBudgetSnapshot>;
 }
 
+export const MEASURED_AVG_DELIVERIES_PER_INNINGS = 117.1;
+export const MEASURED_AVG_SUMMARY_TOKENS = 842.4;
+export const CALIBRATED_ASK_ESTIMATED_TOKENS = 520;
+export const CALIBRATED_SUMMARY_ESTIMATED_TOKENS = 900;
+
+export function isReasoningModelName(model: string): boolean {
+  const lower = model.trim().toLowerCase();
+  return lower.startsWith('openai/gpt-oss-') || lower.includes('reasoning') || lower.includes('-r1');
+}
+
+/**
+ * Shared token estimator for ball commentary batches used by both the runtime quota
+ * reservation (`commentary.service.ts`) and capacity planning (`assessCommentaryCapacity()`).
+ * Accounts for prompt framing, per-ball compact input, structured JSON output, and optional
+ * low-effort reasoning token overhead.
+ */
+export function estimateCommentaryBatchTokens(
+  batchSize: number,
+  options: { model?: string; compact?: boolean; isReasoningModel?: boolean } = {},
+): number {
+  const count = Math.max(1, Math.round(batchSize));
+  const compact = options.compact ?? true;
+  const reasoning =
+    options.isReasoningModel ?? (options.model ? isReasoningModelName(options.model) : true);
+
+  if (!compact) {
+    return 280 + count * 160;
+  }
+  if (reasoning) {
+    // Compact prompt (~140 fixed + ~48/ball in) + JSON output (~18 + ~24/ball out)
+    // + low-effort reasoning (~140 + ~12/ball) + ~15% safety headroom.
+    return Math.ceil((298 + count * 84) * 1.12);
+  }
+  // Compact prompt on a non-reasoning model (zero internal thought tokens) + ~12% headroom.
+  return Math.ceil((155 + count * 68) * 1.12);
+}
+
+/**
+ * Computes realistic effective batch size given ball cadence and batch wait window.
+ * If 1 ball arrives every 2,000 ms and batchWaitMs is 2,500 ms, a flush fires after only
+ * ~2 balls even when batchSize is 5.
+ */
+export function computeEffectiveBatchSize(
+  configuredBatchSize: number,
+  simulatorIntervalMs: number,
+  batchWaitMs?: number,
+): number {
+  const maxB = Math.max(1, configuredBatchSize);
+  if (batchWaitMs === undefined || simulatorIntervalMs <= 0) return maxB;
+  const arrivalsInWindow = Math.floor(batchWaitMs / simulatorIntervalMs) + 1;
+  return Math.max(1, Math.min(maxB, arrivalsInWindow));
+}
+
 export interface CommentaryCapacityAssessment {
   readonly simulatorIntervalMs: number;
   readonly batchSize: number;
+  readonly effectiveBatchSize: number;
   readonly dailyDeliveries: number;
   readonly dailyBatches: number;
   readonly dailyBatchesWithRetries: number;
@@ -59,6 +120,12 @@ export interface CommentaryCapacityAssessment {
   readonly estimatedDailySummaryTokens: number;
   readonly backgroundRpdCap: number;
   readonly backgroundTpdCap: number;
+  readonly totalNonInteractiveReqs: number;
+  readonly totalNonInteractiveTokens: number;
+  readonly totalDailyRequestsRequired: number;
+  readonly totalDailyTokensRequired: number;
+  readonly requiredRpm: number;
+  readonly requiredTpm: number;
   readonly requestCoveragePct: number;
   readonly tokenCoveragePct: number;
   readonly supportsContinuousCoverage: boolean;
@@ -66,34 +133,58 @@ export interface CommentaryCapacityAssessment {
 
 /**
  * Computes whether the configured provider quota can sustain uninterrupted 24/7 AI commentary
- * AND automatic AI innings summaries (3 highlights per completed innings, ~1 innings per 120
- * deliveries including extras ~125-135 balls).
+ * AND automatic AI innings summaries using measured workload evidence:
+ * - Default ~117.1 deliveries per completed T20 innings (measured across 112 innings).
+ * - Realistic `effectiveBatchSize` (never blindly assumes `batchSize` is achieved).
+ * - Separate commentary vs. summary retry amplification factors.
  * Never hides quota shortfalls or treats deterministic text as AI commentary coverage.
  */
 export function assessCommentaryCapacity(params: {
   simulatorIntervalMs: number;
   batchSize: number;
+  batchWaitMs?: number;
+  effectiveBatchSize?: number;
   maxRequestsPerDay: number;
   maxTokensPerDay: number;
   interactiveReservedRpd: number;
   interactiveReservedTpd: number;
   retryOverheadFactor?: number;
+  summaryRetryOverheadFactor?: number;
+  summaryTokensPerRequest?: number;
+  avgDeliveriesPerInnings?: number;
+  isReasoningModel?: boolean;
+  compactPrompt?: boolean;
   maxOvers?: number;
 }): CommentaryCapacityAssessment {
   const retryFactor = params.retryOverheadFactor ?? 1.1;
-  const maxOvers = params.maxOvers ?? 20;
-  const avgDeliveriesPerInnings = Math.max(10, Math.round(maxOvers * 6.2));
+  const summaryRetryFactor = params.summaryRetryOverheadFactor ?? 1.1;
+  const avgDeliveriesPerInnings =
+    params.avgDeliveriesPerInnings ??
+    (params.maxOvers ? Math.max(10, Math.round(params.maxOvers * 5.855)) : MEASURED_AVG_DELIVERIES_PER_INNINGS);
+  const summaryTokensPerRequest = params.summaryTokensPerRequest ?? CALIBRATED_SUMMARY_ESTIMATED_TOKENS;
+  const effectiveBatchSize = Math.max(
+    1,
+    params.effectiveBatchSize ??
+      computeEffectiveBatchSize(params.batchSize, params.simulatorIntervalMs, params.batchWaitMs),
+  );
   const dailyDeliveries = Math.round(86_400_000 / Math.max(100, params.simulatorIntervalMs));
-  const dailyBatches = Math.ceil(dailyDeliveries / Math.max(1, params.batchSize));
+  const dailyBatches = Math.ceil(dailyDeliveries / effectiveBatchSize);
   const dailyBatchesWithRetries = Math.ceil(dailyBatches * retryFactor);
-  const estimatedTokensPerBatch = 280 + Math.max(1, params.batchSize) * 160;
-  const dailyInningsSummaries = Math.ceil((dailyDeliveries / avgDeliveriesPerInnings) * retryFactor);
-  const estimatedDailySummaryTokens = dailyInningsSummaries * 1_100;
+  const estimatedTokensPerBatch = estimateCommentaryBatchTokens(effectiveBatchSize, {
+    compact: params.compactPrompt ?? true,
+    isReasoningModel: params.isReasoningModel ?? true,
+  });
+  const dailyInningsSummaries = Math.ceil((dailyDeliveries / avgDeliveriesPerInnings) * summaryRetryFactor);
+  const estimatedDailySummaryTokens = Math.round(dailyInningsSummaries * summaryTokensPerRequest);
   const estimatedDailyTokens = dailyBatchesWithRetries * estimatedTokensPerBatch;
   const backgroundRpdCap = Math.max(0, params.maxRequestsPerDay - params.interactiveReservedRpd);
   const backgroundTpdCap = Math.max(0, params.maxTokensPerDay - params.interactiveReservedTpd);
   const totalNonInteractiveReqs = dailyBatchesWithRetries + dailyInningsSummaries;
   const totalNonInteractiveTokens = estimatedDailyTokens + estimatedDailySummaryTokens;
+  const totalDailyRequestsRequired = totalNonInteractiveReqs + params.interactiveReservedRpd;
+  const totalDailyTokensRequired = totalNonInteractiveTokens + params.interactiveReservedTpd;
+  const requiredRpm = Math.ceil(totalDailyRequestsRequired / 1_440);
+  const requiredTpm = Math.ceil(totalDailyTokensRequired / 1_440);
   const requestCoveragePct = Number(
     Math.min(100, (backgroundRpdCap / Math.max(1, totalNonInteractiveReqs)) * 100).toFixed(1),
   );
@@ -104,6 +195,7 @@ export function assessCommentaryCapacity(params: {
   return {
     simulatorIntervalMs: params.simulatorIntervalMs,
     batchSize: params.batchSize,
+    effectiveBatchSize,
     dailyDeliveries,
     dailyBatches,
     dailyBatchesWithRetries,
@@ -113,6 +205,12 @@ export function assessCommentaryCapacity(params: {
     estimatedDailySummaryTokens,
     backgroundRpdCap,
     backgroundTpdCap,
+    totalNonInteractiveReqs,
+    totalNonInteractiveTokens,
+    totalDailyRequestsRequired,
+    totalDailyTokensRequired,
+    requiredRpm,
+    requiredTpm,
     requestCoveragePct,
     tokenCoveragePct,
     supportsContinuousCoverage:
@@ -250,7 +348,23 @@ export class AiBudgetManager implements AiQuotaController {
       };
     }
 
-    if (this.activeConcurrent >= this.config.maxConcurrent) {
+    // Strict interactive isolation:
+    // - BOTH background workloads (`commentary` and `innings_summary`) yield 100% of
+    //   interactiveReserved* (RPM, RPD, TPM, TPD, concurrency) so background queues can NEVER
+    //   consume capacity strictly protected for Ask the Match and chat moderation.
+    // - Strictly enforces `maxConcurrent - interactiveReservedConcurrent` without silent clamping
+    //   to 1 (so a promised reservation is NEVER violated). Startup env validation rejects
+    //   `interactiveReservedConcurrent >= maxConcurrent` unless explicitly set to 0 (shared mode).
+    // - Commentary optionally yields `summaryReservedBackground*` (RPM, RPD, TPM, TPD) so busy
+    //   ball queues cannot starve innings summaries inside the shared background pool.
+    const isInteractive = feature === 'moderation' || feature === 'ask';
+    const isBackground = !isInteractive;
+    const isCommentary = feature === 'commentary';
+
+    const effectiveMaxConcurrent = isBackground
+      ? Math.max(0, this.config.maxConcurrent - (this.config.interactiveReservedConcurrent ?? 0))
+      : this.config.maxConcurrent;
+    if (this.activeConcurrent >= effectiveMaxConcurrent) {
       return {
         allowed: false,
         reason: 'CONCURRENCY_LIMIT',
@@ -258,20 +372,17 @@ export class AiBudgetManager implements AiQuotaController {
       };
     }
 
-    // Strict 3-tier priority: interactive (moderation, ask) > innings_summary > commentary.
-    // - Commentary yields 100% of interactiveReserved* so it cannot starve summaries or users.
-    // - Innings summaries yield half of interactiveReserved* so bursty summaries still leave
-    //   strict capacity protected for interactive moderation & Ask requests.
-    const reserveMultiplier =
-      feature === 'commentary' ? 1 : feature === 'innings_summary' ? 0.5 : 0;
-    const effectiveRpm = Math.max(
-      0,
-      this.config.maxRequestsPerMinute - Math.ceil(this.config.interactiveReservedRpm * reserveMultiplier),
-    );
-    const effectiveRpd = Math.max(
-      0,
-      this.config.maxRequestsPerDay - Math.ceil(this.config.interactiveReservedRpd * reserveMultiplier),
-    );
+    const extraSummaryRpm = isCommentary ? (this.config.summaryReservedBackgroundRpm ?? 0) : 0;
+    const extraSummaryRpd = isCommentary ? (this.config.summaryReservedBackgroundRpd ?? 0) : 0;
+    const extraSummaryTpm = isCommentary ? (this.config.summaryReservedBackgroundTpm ?? 0) : 0;
+    const extraSummaryTpd = isCommentary ? (this.config.summaryReservedBackgroundTpd ?? 0) : 0;
+
+    const effectiveRpm = isBackground
+      ? Math.max(0, this.config.maxRequestsPerMinute - this.config.interactiveReservedRpm - extraSummaryRpm)
+      : this.config.maxRequestsPerMinute;
+    const effectiveRpd = isBackground
+      ? Math.max(0, this.config.maxRequestsPerDay - this.config.interactiveReservedRpd - extraSummaryRpd)
+      : this.config.maxRequestsPerDay;
 
     if (this.minuteRequests.length >= effectiveRpm) {
       const oldest = this.minuteRequests[0] ?? currentTime;
@@ -303,10 +414,10 @@ export class AiBudgetManager implements AiQuotaController {
     }
 
     const safeEstimate = Math.max(0, Math.round(estimatedTokens));
-    if (
-      safeEstimate > 0 &&
-      this.currentTokensLastMinute() + safeEstimate > this.config.maxTokensPerMinute
-    ) {
+    const effectiveTpm = isBackground
+      ? Math.max(0, this.config.maxTokensPerMinute - (this.config.interactiveReservedTpm ?? 0) - extraSummaryTpm)
+      : this.config.maxTokensPerMinute;
+    if (safeEstimate > 0 && this.currentTokensLastMinute() + safeEstimate > effectiveTpm) {
       const oldestTokenTs = this.minuteTokens[0]?.ts ?? currentTime;
       return {
         allowed: false,
@@ -317,7 +428,7 @@ export class AiBudgetManager implements AiQuotaController {
 
     const maxTpd = this.config.maxTokensPerDay;
     if (maxTpd !== undefined && safeEstimate > 0) {
-      const reservedTpd = Math.ceil((this.config.interactiveReservedTpd ?? 0) * reserveMultiplier);
+      const reservedTpd = isBackground ? (this.config.interactiveReservedTpd ?? 0) + extraSummaryTpd : 0;
       const effectiveTpd = Math.max(0, maxTpd - reservedTpd);
       if (this.currentTokensLastDay() + safeEstimate > effectiveTpd) {
         const oldestDayTokenTs = this.dayTokens[0]?.ts ?? currentTime;

@@ -115,4 +115,25 @@ describe('parseEnv', () => {
       }),
     ).toThrow(/strictly less than half/);
   });
+
+  it('rejects incompatible AI interactive concurrency reserve >= global maxConcurrent', () => {
+    expect(() =>
+      parseEnv({
+        DATABASE_URL: 'postgresql://user:pass@localhost:5434/db',
+        JWT_SECRET: VALID_SECRET,
+        AI_GLOBAL_MAX_CONCURRENT: '1',
+        AI_INTERACTIVE_RESERVED_CONCURRENT: '1',
+      }),
+    ).toThrow(/AI_INTERACTIVE_RESERVED_CONCURRENT/);
+
+    // Explicit shared single-slot degraded mode (reserved = 0) IS allowed.
+    const shared = parseEnv({
+      DATABASE_URL: 'postgresql://user:pass@localhost:5434/db',
+      JWT_SECRET: VALID_SECRET,
+      AI_GLOBAL_MAX_CONCURRENT: '1',
+      AI_INTERACTIVE_RESERVED_CONCURRENT: '0',
+    });
+    expect(shared.aiGlobalMaxConcurrent).toBe(1);
+    expect(shared.aiInteractiveReservedConcurrent).toBe(0);
+  });
 });

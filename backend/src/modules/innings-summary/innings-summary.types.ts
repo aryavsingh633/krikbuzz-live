@@ -23,6 +23,14 @@ export interface InningsSummaryFact {
   readonly allowedOvers: readonly string[];
   /** Exact slash-separated scores/figures (e.g., "165/6", "3/24") permitted in this highlight. */
   readonly allowedFigures: readonly string[];
+  /**
+   * Exact contextual over/target constraints (never added to global `allowedNumbers` so an
+   * over count like "17" or "3" can never pass as a wicket or run count).
+   */
+  readonly expectedCompletedOvers?: number | null;
+  readonly expectedRemainingBalls?: number | null;
+  readonly expectedMaxOvers?: number | null;
+  readonly expectedTargetRuns?: number | null;
 }
 
 export interface InningsSummaryHighlight {

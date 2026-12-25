@@ -2,11 +2,12 @@ import { randomUUID } from 'node:crypto';
 import type { PrismaClient } from '../../generated/prisma/client.js';
 import {
   claimPendingCommentaryJobs,
+  claimReadyCommentaryBatchAtomic,
   completeCommentaryJobAndPersist,
   deferCommentaryJobWithoutAttemptPenalty,
   failOrRetryCommentaryJob,
   getCommentaryQueueStats,
-  getPendingCommentaryBatchReadiness,
+  reconcileDeferredCommentaryJobs,
 } from './ai-job.repository.js';
 import type { CommentaryService } from './commentary.service.js';
 import type { CommentaryBroadcastEvent, CommentaryQueueStats } from './commentary.types.js';
@@ -18,8 +19,23 @@ export interface CommentaryWorkerConfig {
   batchWaitMs: number;
   maxConcurrent: number;
   leaseMs: number;
+  maxAttempts?: number;
+  maxPendingBacklog?: number;
+  /** Only reconcile missing commentary jobs for deliveries created on/after this timestamp. */
+  eligibleSince?: Date;
   workerId?: string;
   matchId?: string;
+}
+
+export interface CommentaryBatchTelemetry {
+  claimed: number;
+  completed: number;
+  retried: number;
+  failed: number;
+  deferred: number;
+  oldestDueAgeMs: number;
+  generationLatencyMs: number;
+  totalTokens: number | null;
 }
 
 export function computeRetryBackoffMs(attempt: number, random: () => number = Math.random): number {
@@ -73,6 +89,8 @@ export class AiCommentaryWorker {
   private stopPromise: Promise<void> | null = null;
   private readonly inflight = new Set<Promise<void>>();
   private lastStatsLogMs = 0;
+  private lastReconcileMs = 0;
+  private tickCounter = 0;
   private lastErrorCode: string | null = null;
   private lastSuccessAtMs = 0;
 
@@ -109,22 +127,52 @@ export class AiCommentaryWorker {
     );
   }
 
-  /** Executes one claim-process-persist batch cycle (also directly callable in integration tests). */
-  async runOnce(): Promise<{ claimed: number; completed: number; retried: number; failed: number }> {
-    const claimed = await claimPendingCommentaryJobs(this.prisma, {
-      workerId: this.workerId,
-      batchSize: this.config.batchSize,
-      leaseMs: this.config.leaseMs,
-      matchId: this.config.matchId,
-    });
+  /**
+   * Executes one claim-process-persist batch cycle (also directly callable in integration tests).
+   * Pass `useAtomicBatchGate: true` (default in `tick()`) to prevent multi-instance batch splitting.
+   */
+  async runOnce(options: { useAtomicBatchGate?: boolean; preferRecent?: boolean } = {}): Promise<CommentaryBatchTelemetry> {
+    let claimed;
+    let oldestDueAgeMs = 0;
+    if (options.useAtomicBatchGate) {
+      const gated = await claimReadyCommentaryBatchAtomic(this.prisma, {
+        workerId: this.workerId,
+        batchSize: this.config.batchSize,
+        batchWaitMs: this.config.batchWaitMs,
+        leaseMs: this.config.leaseMs,
+        matchId: this.config.matchId,
+        preferRecent: options.preferRecent,
+      });
+      claimed = gated.jobs;
+      oldestDueAgeMs = gated.oldestDueAgeMs;
+    } else {
+      claimed = await claimPendingCommentaryJobs(this.prisma, {
+        workerId: this.workerId,
+        batchSize: this.config.batchSize,
+        leaseMs: this.config.leaseMs,
+        matchId: this.config.matchId,
+      });
+    }
     if (claimed.length === 0) {
-      return { claimed: 0, completed: 0, retried: 0, failed: 0 };
+      return {
+        claimed: 0,
+        completed: 0,
+        retried: 0,
+        failed: 0,
+        deferred: 0,
+        oldestDueAgeMs,
+        generationLatencyMs: 0,
+        totalTokens: null,
+      };
     }
 
     const result = await this.service.generateBatch(claimed);
+    const generationLatencyMs = result.generationLatencyMs ?? 0;
+    const totalTokens = result.totalTokens ?? null;
     let completed = 0;
     let retried = 0;
     let failed = 0;
+    let deferred = 0;
 
     if (result.batchErrorCode) {
       this.lastErrorCode = result.batchErrorCode;
@@ -142,7 +190,10 @@ export class AiCommentaryWorker {
             reason: result.batchErrorCode,
             backoffMs,
           });
-          if (deferOutcome === 'DEFERRED') retried += 1;
+          if (deferOutcome === 'DEFERRED') {
+            retried += 1;
+            deferred += 1;
+          }
         } else {
           const outcome = await failOrRetryCommentaryJob(this.prisma, {
             job,
@@ -155,7 +206,16 @@ export class AiCommentaryWorker {
           else if (outcome === 'FAILED') failed += 1;
         }
       }
-      return { claimed: claimed.length, completed, retried, failed };
+      return {
+        claimed: claimed.length,
+        completed,
+        retried,
+        failed,
+        deferred,
+        oldestDueAgeMs,
+        generationLatencyMs,
+        totalTokens,
+      };
     }
 
     for (const job of claimed) {
@@ -194,7 +254,16 @@ export class AiCommentaryWorker {
       }
     }
 
-    return { claimed: claimed.length, completed, retried, failed };
+    return {
+      claimed: claimed.length,
+      completed,
+      retried,
+      failed,
+      deferred,
+      oldestDueAgeMs,
+      generationLatencyMs,
+      totalTokens,
+    };
   }
 
   private emitBroadcast(event: CommentaryBroadcastEvent): void {
@@ -210,21 +279,27 @@ export class AiCommentaryWorker {
   private async tick(): Promise<void> {
     if (!this.running || this.activeLoops >= this.config.maxConcurrent) return;
     this.activeLoops += 1;
+    this.tickCounter += 1;
+    // Alternate recent-first when catching up from backlog (>2x batchSize) so live viewers get
+    // fresh commentary while regular FIFO ticks prevent older eligible deliveries from starving.
+    const preferRecent = this.tickCounter % 2 === 0;
 
     const p: Promise<void> = (async () => {
-      // Wait for either `batchSize` balls OR `batchWaitMs` elapsed before hitting the LLM.
-      // Without this gate, a 1s poll + 2s simulator sends 1-ball calls and exhausts free-tier RPM!
-      const readiness = await getPendingCommentaryBatchReadiness(this.prisma);
-      if (
-        !shouldFlushCommentaryBatch(
-          readiness,
-          this.config.batchSize,
-          this.config.batchWaitMs,
-        )
-      ) {
-        return;
+      // Periodically promote durable DEFERRED_BACKLOG_PRESSURE rows as active queue headroom opens.
+      // Works across restarts, failovers, and enable/disable toggles (no eligibleSince blind spot).
+      const nowMs = Date.now();
+      if (this.config.matchId && nowMs - this.lastReconcileMs >= 5_000) {
+        this.lastReconcileMs = nowMs;
+        await reconcileDeferredCommentaryJobs(this.prisma, {
+          matchId: this.config.matchId,
+          maxPendingBacklog: this.config.maxPendingBacklog ?? 200,
+          limit: this.config.batchSize * 2,
+        });
       }
-      await this.runOnce();
+
+      // Single locked transaction checks batchSize/batchWaitMs AND claims atomically so two
+      // backend instances cannot split one ready batch into partial LLM calls.
+      await this.runOnce({ useAtomicBatchGate: true, preferRecent });
     })()
       .then(() => undefined)
       .catch((err: unknown) => {

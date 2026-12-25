@@ -107,3 +107,8 @@
 - **Browser-vendor speech processing disclosure:** Built-in browser speech recognition may send audio to the browser vendor's speech service (e.g. Google/Apple). This limitation is disclosed directly in the Ask UI.
 - **Safe rendering & offline isolation:** Transcripts and answers render strictly as plain React text (zero `dangerouslySetInnerHTML`). Neither audio nor voice transcripts are cached in Service Worker Cache Storage or queued offline.
 - **Permission denial & rate-limit preservation:** `not-allowed` / `service-not-allowed` set a clear error state without retry loops. Voice-originated questions cannot bypass `MAX_ASK_QUESTION_LENGTH` (300 chars), rate limits, or AI quota controls.
+
+### AI Hardening Security Notes
+- **Contextual numeric validation:** `innings-summary.validation.ts` binds over counts (`"17 overs"`, `"3 overs"`) and target numbers (`"target of 188"`) strictly to their grammatical contexts so they never expand general numeric allowlists.
+- **Interactive quota isolation:** Background workers (`commentary`, `innings_summary`) cannot drain interactive `RPM`/`RPD`/`TPM`/`TPD`/`concurrency` reserves protecting fail-closed chat moderation and Ask the Match.
+- **Opt-in live benchmark & recovery safety:** `benchmark-commentary.ts` refuses to make external AI calls unless `RUN_LIVE_AI_BENCHMARK=true`. `recover-ai-jobs.ts` defaults to `--dry-run`, never logs secrets/payloads, and skips rows that already have canonical outputs or permanent configuration errors.

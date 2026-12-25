@@ -87,7 +87,9 @@ export interface CreateAppOptions {
         | 'aiGlobalMaxConcurrent'
         | 'aiInteractiveReservedRpm'
         | 'aiInteractiveReservedRpd'
+        | 'aiInteractiveReservedTpm'
         | 'aiInteractiveReservedTpd'
+        | 'aiInteractiveReservedConcurrent'
         | 'aiAskTimeoutMs'
         | 'aiAskMaxConcurrentGlobal'
         | 'aiAskMaxConcurrentPerIp'
@@ -326,8 +328,12 @@ export function createApp(options: CreateAppOptions = {}) {
             options.env.aiInteractiveReservedRpm ?? (aiProvider === 'groq' ? 10 : 30),
           interactiveReservedRpd:
             options.env.aiInteractiveReservedRpd ?? (aiProvider === 'groq' ? 300 : 2_000),
+          interactiveReservedTpm:
+            options.env.aiInteractiveReservedTpm ?? (aiProvider === 'groq' ? 1_500 : 15_000),
           interactiveReservedTpd:
             options.env.aiInteractiveReservedTpd ?? (aiProvider === 'groq' ? 40_000 : 500_000),
+          interactiveReservedConcurrent:
+            options.env.aiInteractiveReservedConcurrent ?? (aiProvider === 'groq' ? 1 : 2),
         },
         // Timer disabled inside createApp() so test servers never leak handles;
         // server.ts owns the scheduled hourly retention pruner.

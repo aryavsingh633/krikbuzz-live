@@ -1,3 +1,4 @@
+export * from './ai-job.recovery.js';
 export * from './ai-job.repository.js';
 export * from './ai-job.worker.js';
 export * from './commentary.context.js';

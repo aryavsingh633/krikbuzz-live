@@ -182,3 +182,7 @@ Latency is measured from post-commit `onDeliveryCommitted` timestamp to parsed `
 ### B3 Manual Browser Verification Limitations
 - Automated Vitest tests use mocked native `SpeechRecognition` and `speechSynthesis` APIs without triggering real microphones, speakers, or live AI calls.
 - Real microphone permission prompts, acoustic accuracy, speaker audio output, mobile browser behavior, and installed-PWA voice usage must be verified manually on physical hardware over `localhost` or HTTPS.
+
+### AI Capacity Hardening Tests
+- **Unit regressions:** `innings-summary.unit.test.ts` (all 6 historical summary validation failure patterns + strict contextual guards + interactive reserve isolation), `commentary.unit.test.ts` (compact `{"c":[{"s","t"}]}` schema, legacy compatibility, input byte savings, `estimateCommentaryBatchTokens()`, `computeEffectiveBatchSize()`), `ai-budget.unit.test.ts` (interactive TPM/concurrency isolation, low-cap non-deadlock, background summary fairness).
+- **Integration & mocked 2-instance benchmark:** `ai-capacity-hardening.integration.test.ts` verifies atomic dual-worker batch claiming (zero splits), backlog-cap recovery without disabled-era backfill, dry-run/scoped historical job recovery, shared durable TPM/concurrency isolation + 429 fallback cooldown, and a 50-client two-instance Redis benchmark measuring latency, cadence, batch efficiency, and quota recovery.

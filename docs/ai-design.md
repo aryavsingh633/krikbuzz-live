@@ -195,3 +195,51 @@ flowchart TD
 - **Locale support:** Default recognition locale is `en-IN` with `en-US` and `en-GB` selectable. Non-English multilingual question understanding is not claimed or guaranteed.
 - **Answer playback (TTS):** Clicking **Listen to Answer** reads strictly the returned `answer` string using `window.speechSynthesis` with sensible English voice selection (`en-IN` → English default → any English voice) and default rate `1.0`. No extra AI or backend requests are made, hidden metadata/JSON is never spoken, and answers never auto-play.
 - **Browser & offline limitations:** Web Speech API support varies across browsers (best on Chromium/Edge and Safari over HTTPS; Firefox desktop lacks `SpeechRecognition`). Browser speech recognition often depends on the vendor's cloud speech service, so voice recognition is disabled when offline and not cached in the service worker.
+
+---
+
+## 7. AI Capacity Hardening & Verified Workload (Part 2)
+
+### Measured Findings & Calibrated Token Estimates (`krikbuzz_dev`)
+- **Simulator cadence:** avg `2,003.9 ms` (`p50 2,001 ms`, `p95 2,009 ms`) across `13,113` active gaps.
+- **Average completed innings length:** **`117.1` deliveries** (`112` completed innings: `64` full 20-ov, `25` all-out, `23` chased).
+- **`ask` token usage:** measured avg **`501.7`** (`497–505`) → calibrated estimate **`520` tokens** (`CALIBRATED_ASK_ESTIMATED_TOKENS`).
+- **`innings_summary` token usage:** measured avg **`842.4`** (`803–867`) → calibrated estimate **`900` tokens** (`CALIBRATED_SUMMARY_ESTIMATED_TOKENS`).
+- **Commentary compact prompt & schema:**
+  - System prompt reduced from `626` chars (~`157` tok) to compact form (~`340` chars incl. key legend).
+  - Per-ball `<d>` object omits constant/default fields (`extraType='NONE'`, `extraRuns=0`, `isLegal=true`, `innings=1`, `target=null`), shrinking a typical fair ball from `353` chars (~`89` tok) to `98` chars (~`25` tok, **~72% smaller**).
+  - Output schema uses compact `{"c":[{"s":int,"t":"line"}]}` (legacy `{"commentaries":[{"seq","text"}]}` remains accepted by `parseCommentaryBatchResponse()`).
+  - Full `CommentaryJobPayload` remains intact in `ai_jobs.payload` for strict factual validation.
+  - `estimateCommentaryBatchTokens()` is shared between runtime reservations and `assessCommentaryCapacity()`, modeling both `openai/gpt-oss-*` reasoning models and non-reasoning models.
+
+### Innings Summary Contextual Validation Fixes
+- Resolved historical validation failures (`6/35` = `17.1%` failure rate, `1.63×` request amplification) **without** globally loosening `allowedNumbers`:
+  - `expectedCompletedOvers` / `expectedRemainingBalls` / `expectedMaxOvers` validate `"17 overs"`, `"14 overs"`, `"3 overs"`, and `"19 overs and 2 balls"` strictly in over-unit grammar (so `"17 wickets"` or `"3 wickets"` on a 2-wicket bowler still fail!).
+  - `expectedTargetRuns` validates both Innings 1 (`totalRuns + 1`) and Innings 2 (`targetRuns`) strictly in target/chasing phrasing (so target `"188"` cannot pass as runs scored).
+  - Speculative descriptors (`turning point`, `masterclass`, `record`, etc.) remain strictly rejected.
+
+### Strict Interactive Quota Isolation & Multi-Instance Batching
+- Both `AiBudgetManager` and `DurableAiBudgetManager` enforce strict isolation: **both** background workloads (`commentary` and `innings_summary`) yield **100%** of `interactiveReservedRpm`, `interactiveReservedRpd`, `interactiveReservedTpm`, `interactiveReservedTpd`, and `interactiveReservedConcurrent`.
+- **Consistent concurrency reservation policy:** `parseEnv()` rejects `AI_INTERACTIVE_RESERVED_CONCURRENT >= AI_GLOBAL_MAX_CONCURRENT` when reserved `> 0` (must keep `>= 1` background slot). Neither budget manager silently clamps background concurrency up to `1` — promised interactive reservations are strictly honored. Set `AI_INTERACTIVE_RESERVED_CONCURRENT=0` explicitly for shared single-slot degraded mode (interactive cannot preempt an in-flight background call).
+- Optional `summaryReservedBackgroundRpm` / `summaryReservedBackgroundRpd` / `summaryReservedBackgroundTpm` / `summaryReservedBackgroundTpd` keep background request **and** token capacity available for summaries ahead of commentary.
+- Settlement retries transient DB errors up to 3 times (`50ms → 150ms → 400ms`) **without** repeating external AI calls, plus a local fallback HTTP 429 cooldown safeguard.
+- `claimReadyCommentaryBatchAtomic()` acquires a short PostgreSQL advisory transaction lock (`ai_comm_batch:<matchId>`) to check readiness AND claim atomically, preventing two backend instances from splitting one ready batch into partial calls.
+- **Durable restart-safe commentary eligibility (zero schema migration):** Inside `enqueueCommentaryJobInTx()`, every delivery created while `AI_COMMENTARY_ENABLED=true` writes a durable `ai_jobs` row. When active queue depth (`PROCESSING` + non-deferred `PENDING`) hits `maxPendingBacklog`, the row is persisted with `last_error = 'DEFERRED_BACKLOG_PRESSURE'` and `run_after = clock_timestamp() + 365 days`. Workers never claim deferred rows directly; `reconcileDeferredCommentaryJobs()` promotes them under an advisory lock strictly as headroom opens — surviving restarts, failovers, and enable/disable toggles without touching disabled-era history.
+- **Storage growth during sustained outages/quota exhaustion:** Each deferred `ai_jobs` row uses ~`1.1 KB` (JSON payload + tuple/index overhead): **~`47 MB/day` (`~1.4 GB/month`)** at `2.0s` cadence (`43,200` balls/day) or **~`38 MB/day` (`~1.1 GB/month`)** at `2.5s` cadence (`34,560` balls/day). *(An optional future migration adding `ball_deliveries.commentary_eligible BOOLEAN NOT NULL DEFAULT false` could cut parked storage to ~1 byte/row if multi-month outages without pruning are ever required.)*
+
+### Reconciled Baseline vs. Post-Hardening Estimates
+- **Why audit (`16.92M` comm / `17.46M` total) differed from Part 2 legacy formula (`14.80M` total):** The legacy inline formula (`280 + 160 × b` = `600` tok/batch at `eff=2`) understated fixed `openai/gpt-oss-20b` low-effort reasoning overhead compared with the audit model (`450 + 131 × b` = `712` tok/batch at `eff=2`), accounting for `112 × 23,761 = 2.66M` tokens/day. All percentage savings below use the consistent `17.46M` total / `24,663` reqs baseline (`1.63×` pre-fix summary retries, `300` RPD / `40k` TPD interactive reserve).
+
+### Candidate Capacity Table (`assessCommentaryCapacity()`, `1.1×` target retry, `117.1` balls/innings)
+| Scenario | Interval | Batch Size (eff.) | Commentary Reqs/day | Summary Reqs/day | Est. Total Reqs/day *(incl. 300 int.)* | Est. Total Tokens/day *(incl. 40k int.)* | vs. Audit Baseline *(24,663 / 17.46M)* | Free Tier Viable? |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| Reasoning (`gpt-oss-20b`, compact) | `2.0 s` | `5` (`5`) | ~9,504 | ~406 | **~10,210** | **~8.06M** | −58.6% req / −53.8% tok | **NO** |
+| Reasoning (`gpt-oss-20b`, compact) | `2.5 s` | `5` (`5`) | ~7,604 | ~325 | **~8,229** | **~6.45M** | −66.6% req / −63.1% tok | **NO** |
+| Reasoning (`gpt-oss-20b`, compact) | `2.5 s` | `10` (`10`) | ~3,802 | ~325 | **~4,427** | **~5.18M** | −82.1% req / −70.3% tok | **NO** |
+| Non-reasoning candidate (compact) | `2.0 s` | `5` (`5`) | ~9,504 | ~406 | **~10,210** | **~5.68M** | −58.6% req / −67.5% tok | **NO** |
+| Non-reasoning candidate (compact) | `2.5 s` | `5` (`5`) | ~7,604 | ~325 | **~8,229** | **~4.55M** | −66.6% req / −73.9% tok | **NO** |
+| Non-reasoning candidate (compact) | `2.5 s` | `10` (`10`) | ~3,802 | ~325 | **~4,427** | **~3.89M** | −82.1% req / −77.7% tok | **NO** |
+
+- **Provider verdict:** Groq free tier (`30 RPM`, `1,000 RPD`, `8,000 TPM`, `200,000 TPD`) **cannot** sustain continuous 24/7 AI commentary on every delivery even after all prompt/batching optimizations. Higher-quota/paid capacity (or an explicit approved sampling policy) is still required for 24/7 commentary.
+- **Candidate non-reasoning models (verify live before switching):** Groq `llama-3.1-8b-instant` / `llama-3.3-70b-versatile` (check strict `json_schema` support via opt-in `src/scripts/benchmark-commentary.ts` with `RUN_LIVE_AI_BENCHMARK=true`). Do **not** assume all models support `json_schema` or `reasoning_effort`.
+- **Safe historical recovery CLI:** `backend/src/scripts/recover-ai-jobs.ts` defaults to `--dry-run`, categorizes `quota` / `validation` / `expired` / `permanent`, preserves existing canonical outputs, and never deletes rows.

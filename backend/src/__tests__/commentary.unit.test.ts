@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  assessCommentaryCapacity,
+  computeEffectiveBatchSize,
+  estimateCommentaryBatchTokens,
+} from '../modules/ai/index.js';
+import {
+  buildCompactCommentaryInput,
   computeRetryBackoffMs,
   createCommentaryService,
   parseCommentaryBatchResponse,
@@ -202,5 +208,58 @@ describe('commentary batch parsing & factual grounding validator', () => {
     expect(validateCommentaryFacts('DRS review skipped, four runs for Kohli, 34/1.', fourBall).valid).toBe(false);
     // Strictly grounded line with exact score & over passes!
     expect(validateCommentaryFacts('Four on 3.3! V. Kohli scores 4 runs off M. Starc, IND 34/1.', fourBall).valid).toBe(true);
+  });
+
+  it('supports compact JSON commentary schema, shrinks per-ball prompt input, and adjusts capacity estimates', () => {
+    const compactRaw = JSON.stringify({
+      c: [
+        { s: 10, t: 'Kohli picks up four off Starc, score 34/1.' },
+        { s: 99, t: 'Unknown seq ignored.' },
+        { s: 11, t: 'Dup A' },
+        { s: 11, t: 'Dup B' },
+      ],
+    });
+    const parsedCompact = parseCommentaryBatchResponse(compactRaw, new Set([10, 11, 12]));
+    expect([...parsedCompact.accepted.keys()]).toEqual([10]);
+    expect([...parsedCompact.invalidSeqs].sort()).toEqual([11, 12]);
+
+    const compactObj = buildCompactCommentaryInput(makePayload());
+    const legacyObj = {
+      seq: 42, cycle: 1, innings: 1, over: 4, ballInOver: 3, overNotation: '3.3', isLegal: true,
+      battingTeam: 'IND', bowlingTeam: 'AUS', batter: 'V. Kohli', bowler: 'M. Starc',
+      battingRuns: 4, extraType: 'NONE', extraRuns: 0, totalRuns: 4, isBoundary: true,
+      isWicket: false, wicketType: null, dismissedPlayer: null, scoreAfter: '34/1', targetRuns: null,
+    };
+    expect(JSON.stringify(compactObj).length).toBeLessThan(JSON.stringify(legacyObj).length * 0.4);
+    expect('x' in compactObj).toBe(false);
+    expect('tg' in compactObj).toBe(false);
+
+    // Non-reasoning model requires far fewer tokens than gpt-oss reasoning model.
+    const reasTok = estimateCommentaryBatchTokens(5, { model: 'openai/gpt-oss-20b' });
+    const nonReasTok = estimateCommentaryBatchTokens(5, { model: 'llama-3.1-8b-instant' });
+    expect(nonReasTok).toBeLessThan(reasTok * 0.7);
+
+    // Effective batch size exposes old 2500ms wait mismatch vs aligned 10500ms wait.
+    expect(computeEffectiveBatchSize(5, 2_000, 2_500)).toBe(2);
+    expect(computeEffectiveBatchSize(5, 2_000, 10_500)).toBe(5);
+    expect(computeEffectiveBatchSize(5, 2_500, 10_500)).toBe(5);
+    expect(computeEffectiveBatchSize(10, 2_500, 10_500)).toBe(5);
+
+    const cap = assessCommentaryCapacity({
+      simulatorIntervalMs: 2_500,
+      batchSize: 5,
+      batchWaitMs: 10_500,
+      maxRequestsPerDay: 900,
+      maxTokensPerDay: 180_000,
+      interactiveReservedRpd: 300,
+      interactiveReservedTpd: 40_000,
+      isReasoningModel: false,
+      compactPrompt: true,
+    });
+    expect(cap.effectiveBatchSize).toBe(5);
+    expect(cap.dailyDeliveries).toBe(34_560);
+    expect(cap.supportsContinuousCoverage).toBe(false);
+    expect(cap.requiredRpm).toBeGreaterThan(0);
+    expect(cap.requiredTpm).toBeGreaterThan(0);
   });
 });

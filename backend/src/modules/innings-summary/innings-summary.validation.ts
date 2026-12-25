@@ -83,19 +83,28 @@ function validateNumbersForFact(
   const slashMatches = text.match(/\b\d+\/\d+\b/g) ?? [];
   let stripped = text;
 
-  // Innings 1 may validly state the 2nd-innings target it established (= totalRuns + 1).
-  const expectedTarget = context.snapshot.totalRuns + 1;
-  if (context.snapshot.inningsNumber === 1 && fact.factId === 'INNINGS_TOTAL') {
-    const targetPattern = /\btarget(?:\s+of)?\s+(\d+)\b/gi;
+  // 1. Contextual target validation (Innings 1 sets totalRuns+1; Innings 2 references targetRuns).
+  //    Validates target strictly in target/chasing phrasing so a target number cannot pass as
+  //    runs scored or wickets elsewhere in the sentence.
+  const expectedTarget =
+    fact.expectedTargetRuns !== undefined
+      ? fact.expectedTargetRuns
+      : context.snapshot.inningsNumber === 1 && fact.factId === 'INNINGS_TOTAL'
+        ? context.snapshot.totalRuns + 1
+        : null;
+  if (expectedTarget !== null) {
+    const targetPattern =
+      /\b(?:target(?:\s+(?:of|was|set\s+at))?|chasing(?:\s+(?:a\s+)?target\s+of)?)\s+(\d+)\b/gi;
     let m: RegExpExecArray | null;
     while ((m = targetPattern.exec(stripped)) !== null) {
       if (Number(m[1]) !== expectedTarget) {
-        return `Innings 1 target claim "${m[1]}" does not match ${expectedTarget}`;
+        return `Target claim "${m[1]}" does not match ${expectedTarget} for fact ${fact.factId}`;
       }
     }
-    stripped = stripped.replace(/\btarget(?:\s+of)?\s+(\d+)\b/gi, ' ');
+    stripped = stripped.replace(targetPattern, ' ');
   }
 
+  // 2. Exact slash-separated scores or bowling figures (e.g., "165/6", "2/14").
   for (const fig of slashMatches) {
     if (!fact.allowedFigures.includes(fig)) {
       return `Unsupported figure "${fig}" for fact ${fact.factId}`;
@@ -103,6 +112,7 @@ function validateNumbersForFact(
     stripped = stripped.replace(fig, ' ');
   }
 
+  // 3. Decimal over notations (e.g., "17.0", "3.2") and decimal rates (RR/SR/econ).
   const decMatches = stripped.match(/\b\d+\.\d+\b/g) ?? [];
   for (const dec of decMatches) {
     if (fact.allowedOvers.includes(dec)) {
@@ -116,12 +126,65 @@ function validateNumbersForFact(
     stripped = stripped.replace(dec, ' ');
   }
 
-  // Remove benign ordinal innings markers when they match the actual innings number.
+  // 4. Contextual over phrases — strictly binds integer overs and remaining legal balls to
+  //    over-unit grammar so "17 overs" passes for 102 legal balls while "17 wickets" fails.
+  if (fact.expectedCompletedOvers !== undefined && fact.expectedCompletedOvers !== null) {
+    const completedOvers = fact.expectedCompletedOvers;
+    const remBalls = fact.expectedRemainingBalls ?? 0;
+
+    // 4a. Explicit "<overs> overs and <balls> ball(s)" phrasing (exact incomplete over match).
+    const oversAndBallsRe = /\b(\d+)\s+(?:completed\s+|full\s+)?overs?\s*(?:and|,)\s*(\d+)\s+balls?\b/gi;
+    let m: RegExpExecArray | null;
+    while ((m = oversAndBallsRe.exec(stripped)) !== null) {
+      if (Number(m[1]) !== completedOvers || Number(m[2]) !== remBalls) {
+        return `Over/ball claim "${m[1]} overs ${m[2]} balls" does not match ${completedOvers}.${remBalls} for fact ${fact.factId}`;
+      }
+    }
+    stripped = stripped.replace(oversAndBallsRe, ' ');
+
+    // 4b. Explicit "<maxOvers>-over" or "of <maxOvers> overs" match-length phrasing (INNINGS_TOTAL/CHASE_OUTCOME).
+    if (fact.expectedMaxOvers !== undefined && fact.expectedMaxOvers !== null) {
+      const maxOv = fact.expectedMaxOvers;
+      const matchLenRe = /\b(?:of\s+(\d+)\s+overs?|(\d+)-over)\b/gi;
+      while ((m = matchLenRe.exec(stripped)) !== null) {
+        const val = Number(m[1] ?? m[2]);
+        if (val !== maxOv) {
+          return `Scheduled over limit "${val}" does not match ${maxOv} for fact ${fact.factId}`;
+        }
+      }
+      stripped = stripped.replace(matchLenRe, ' ');
+    }
+
+    // 4c. Integer "<N> over(s)/ov" phrasing (e.g., "17 overs", "14 overs", "3 overs", "3 ov").
+    //     Only accepts bare integer N when remBalls === 0, OR when qualified with completed/full
+    //     so rounding 17.4 down to "in 17 overs" is rejected as inaccurate!
+    const intOversRe = /\b(\d+)\s*(completed\s+|full\s+)?(?:overs?|ov)\b/gi;
+    while ((m = intOversRe.exec(stripped)) !== null) {
+      const claimedOvers = Number(m[1]);
+      const isQualified = Boolean(m[2]);
+      const matchesExact = remBalls === 0 && claimedOvers === completedOvers;
+      const matchesQualified = isQualified && claimedOvers === completedOvers;
+      const matchesMaxScheduled =
+        !isQualified &&
+        fact.expectedMaxOvers !== undefined &&
+        fact.expectedMaxOvers !== null &&
+        claimedOvers === fact.expectedMaxOvers &&
+        remBalls === 0 &&
+        completedOvers === fact.expectedMaxOvers;
+      if (!matchesExact && !matchesQualified && !matchesMaxScheduled) {
+        return `Unsupported integer overs "${claimedOvers}" (actual ${completedOvers}.${remBalls}) for fact ${fact.factId}`;
+      }
+    }
+    stripped = stripped.replace(intOversRe, ' ');
+  }
+
+  // 5. Remove benign ordinal innings markers when they match the actual innings number.
   stripped = stripped.replace(/\b(1st|2nd)\b/gi, (match) => {
     const expected = lower.includes('1st') && match.toLowerCase() === '1st' ? 1 : 2;
     return fact.allowedNumbers.includes(expected) ? ' ' : match;
   });
 
+  // 6. All remaining standalone integers must match the fact's own strict numeric allowlist.
   const intMatches = stripped.match(/\b\d+\b/g) ?? [];
   for (const tok of intMatches) {
     const num = Number(tok);

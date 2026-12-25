@@ -36,6 +36,9 @@ export interface AiCompletionResult {
   model: string;
   provider: AiProviderName;
   totalTokens?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  reasoningTokens?: number;
 }
 
 export interface AiClient {
@@ -440,14 +443,29 @@ export function createOpenAiCompatibleClient(
           : model;
 
       let totalTokens: number | undefined;
-      if (isPlainObject(payload.usage) && typeof payload.usage.total_tokens === 'number') {
-        const rawTotal = payload.usage.total_tokens;
-        if (Number.isFinite(rawTotal) && rawTotal >= 0) {
-          totalTokens = Math.round(rawTotal);
+      let inputTokens: number | undefined;
+      let outputTokens: number | undefined;
+      let reasoningTokens: number | undefined;
+      if (isPlainObject(payload.usage)) {
+        const readTok = (v: unknown): number | undefined =>
+          typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : undefined;
+        totalTokens = readTok(payload.usage.total_tokens);
+        inputTokens = readTok(payload.usage.prompt_tokens);
+        outputTokens = readTok(payload.usage.completion_tokens);
+        if (isPlainObject(payload.usage.completion_tokens_details)) {
+          reasoningTokens = readTok(payload.usage.completion_tokens_details.reasoning_tokens);
         }
       }
 
-      return { content, model: resolvedModel, provider, totalTokens };
+      return {
+        content,
+        model: resolvedModel,
+        provider,
+        totalTokens,
+        inputTokens,
+        outputTokens,
+        reasoningTokens,
+      };
     },
   };
 }

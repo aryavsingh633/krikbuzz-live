@@ -128,3 +128,12 @@
 ### Phase 14 — Final Audit, Documentation & Submission
 - **Objective:** Final cleanup, verify zero secrets/junk committed, polish README + demo credentials + architecture notes, and prepare competition submission.
 - **Acceptance Criteria:** Fresh-eyes evaluator checklist 100% green on public deployment and GitHub repo.
+
+---
+
+## AI Capacity Hardening (Post-B3, Pre-Final Audit) — Complete
+- Contextual innings summary validation fixes (`17.0`/`14.0`/`3.0` overs, innings-2 target phrasing, strict numeric isolation).
+- Compact commentary prompt (~72% smaller per-ball input JSON) and compact `{"c":[{"s","t"}]}` output schema with legacy fallback.
+- Atomic multi-instance commentary batch claiming (`claimReadyCommentaryBatchAtomic()`), bounded backlog reconciliation (`reconcileMissingCommentaryJobs()`), and safe dry-run recovery CLI (`recover-ai-jobs.ts`).
+- Strict interactive quota isolation (`RPM`, `RPD`, `TPM`, `TPD`, `concurrency`) from both `commentary` and `innings_summary`, settlement retries + local 429 cooldown safeguard, calibrated token estimates (`ask=520`, `summary=900`), and opt-in model benchmark script (`benchmark-commentary.ts`).
+- Remaining external blocker for 24/7 live commentary: provider free-tier quota (`1,000 RPD` / `200,000 TPD`) remains insufficient; requires approved paid/higher-quota key or approved sampling policy before AWS deployment.

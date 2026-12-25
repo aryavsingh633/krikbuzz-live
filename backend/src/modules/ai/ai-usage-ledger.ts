@@ -16,6 +16,7 @@ const MAX_COOLDOWN_MS = 15 * 60_000;
 const DEFAULT_LEASE_MS = 45_000;
 const DEFAULT_RETENTION_DAYS = 7;
 const DEFAULT_PRUNE_BATCH = 5_000;
+const SETTLE_RETRY_DELAYS_MS = [50, 150, 400];
 
 interface AggregateRow {
   active_concurrent: bigint;
@@ -58,6 +59,8 @@ export class DurableAiBudgetManager implements AiQuotaController {
   private readonly leaseMs: number;
   private readonly retentionDays: number;
   private readonly pruneTimer: NodeJS.Timeout | null;
+  /** Secondary belt-and-suspenders local cooldown if DB settlement fails after an HTTP 429. */
+  private localFallbackCooldownUntilMs = 0;
 
   constructor(
     private readonly prisma: PrismaClient,
@@ -176,30 +179,49 @@ export class DurableAiBudgetManager implements AiQuotaController {
     estimatedTokens: number,
     model = 'unknown',
   ): Promise<AiBudgetAcquireResult | AiBudgetDeniedResult> {
+    const nowMs = Date.now();
+    if (this.localFallbackCooldownUntilMs > nowMs) {
+      return {
+        allowed: false,
+        reason: 'COOLDOWN_429',
+        retryAfterMs: Math.max(MIN_COOLDOWN_MS, this.localFallbackCooldownUntilMs - nowMs),
+      };
+    }
+
     const safeEstimate = Math.max(0, Math.round(estimatedTokens));
     const safeModel = model.trim().slice(0, 100) || 'unknown';
     const provider = this.config.provider;
-    // Strict 3-tier priority: interactive (moderation, ask) > innings_summary > commentary.
-    // - Commentary yields 100% of interactiveReserved* so ball queues cannot starve summaries or users.
-    // - Innings summaries yield half of interactiveReserved* so summaries never exhaust the strict
-    //   interactive reserve protecting live chat moderation and Ask the Match.
-    const reserveMultiplier =
-      feature === 'commentary' ? 1 : feature === 'innings_summary' ? 0.5 : 0;
-    const effectiveRpm = Math.max(
-      0,
-      this.config.maxRequestsPerMinute - Math.ceil(this.config.interactiveReservedRpm * reserveMultiplier),
-    );
-    const effectiveRpd = Math.max(
-      0,
-      this.config.maxRequestsPerDay - Math.ceil(this.config.interactiveReservedRpd * reserveMultiplier),
-    );
+    // Strict interactive isolation matching AiBudgetManager:
+    // - BOTH background workloads (`commentary` and `innings_summary`) yield 100% of
+    //   interactiveReserved* (RPM, RPD, TPM, TPD, concurrency) so background queues can NEVER
+    //   consume capacity strictly protected for Ask the Match and chat moderation.
+    // - Strictly enforces `maxConcurrent - interactiveReservedConcurrent` without silent clamping
+    //   to 1 (so promised interactive reservations are NEVER violated). Startup env validation
+    //   rejects `interactiveReservedConcurrent >= maxConcurrent` unless explicitly set to 0.
+    // - Commentary optionally yields `summaryReservedBackground*` (RPM, RPD, TPM, TPD) so ball
+    //   queues cannot starve innings summaries inside the shared background pool.
+    const isBackground = feature === 'commentary' || feature === 'innings_summary';
+    const isCommentary = feature === 'commentary';
+    const effectiveMaxConcurrent = isBackground
+      ? Math.max(0, this.config.maxConcurrent - (this.config.interactiveReservedConcurrent ?? 0))
+      : this.config.maxConcurrent;
+    const extraSummaryRpm = isCommentary ? (this.config.summaryReservedBackgroundRpm ?? 0) : 0;
+    const extraSummaryRpd = isCommentary ? (this.config.summaryReservedBackgroundRpd ?? 0) : 0;
+    const extraSummaryTpm = isCommentary ? (this.config.summaryReservedBackgroundTpm ?? 0) : 0;
+    const extraSummaryTpd = isCommentary ? (this.config.summaryReservedBackgroundTpd ?? 0) : 0;
+    const effectiveRpm = isBackground
+      ? Math.max(0, this.config.maxRequestsPerMinute - this.config.interactiveReservedRpm - extraSummaryRpm)
+      : this.config.maxRequestsPerMinute;
+    const effectiveRpd = isBackground
+      ? Math.max(0, this.config.maxRequestsPerDay - this.config.interactiveReservedRpd - extraSummaryRpd)
+      : this.config.maxRequestsPerDay;
+    const effectiveTpm = isBackground
+      ? Math.max(0, this.config.maxTokensPerMinute - (this.config.interactiveReservedTpm ?? 0) - extraSummaryTpm)
+      : this.config.maxTokensPerMinute;
     const maxTpd = this.config.maxTokensPerDay;
     const effectiveTpd =
       maxTpd !== undefined
-        ? Math.max(
-            0,
-            maxTpd - Math.ceil((this.config.interactiveReservedTpd ?? 0) * reserveMultiplier),
-          )
+        ? Math.max(0, maxTpd - (isBackground ? (this.config.interactiveReservedTpd ?? 0) + extraSummaryTpd : 0))
         : null;
     const featureCap = this.config.featureMaxRpm?.[feature];
     const leaseSec = Math.max(5, Math.ceil(this.leaseMs / 1000));
@@ -262,7 +284,7 @@ export class DurableAiBudgetManager implements AiQuotaController {
           };
         }
 
-        if (Number(agg.active_concurrent) >= this.config.maxConcurrent) {
+        if (Number(agg.active_concurrent) >= effectiveMaxConcurrent) {
           return {
             allowed: false as const,
             reason: 'CONCURRENCY_LIMIT' as const,
@@ -297,7 +319,7 @@ export class DurableAiBudgetManager implements AiQuotaController {
           };
         }
 
-        if (safeEstimate > 0 && Number(agg.tokens_1m) + safeEstimate > this.config.maxTokensPerMinute) {
+        if (safeEstimate > 0 && Number(agg.tokens_1m) + safeEstimate > effectiveTpm) {
           return {
             allowed: false as const,
             reason: 'GLOBAL_TPM_LIMIT' as const,
@@ -353,14 +375,28 @@ export class DurableAiBudgetManager implements AiQuotaController {
     const settleOnce = async (input: AiReservationSettleInput): Promise<void> => {
       if (settled) return;
       settled = true;
-      try {
-        await this.settleEvent(outcome.eventId, input);
-      } catch (err) {
-        // Conservative fallback: row remains RESERVED until lease expires, then converts to UNKNOWN.
-        console.warn(
-          '[ai-usage] Failed to settle reservation:',
-          err instanceof Error ? err.message : 'Unknown error',
-        );
+      // Record local fallback cooldown synchronously on HTTP 429 BEFORE attempting DB writes
+      // so transient DB blips cannot cause immediate retry storms on this process.
+      if (input.statusCode === 429) {
+        this.recordProviderRateLimit(input.retryAfterMs);
+      }
+      // Retry transient DB settlement errors WITHOUT ever repeating the external AI request
+      // or inserting a duplicate ai_usage_events row (UPDATE is strictly idempotent by eventId).
+      for (let attempt = 0; attempt <= SETTLE_RETRY_DELAYS_MS.length; attempt += 1) {
+        try {
+          await this.settleEvent(outcome.eventId, input);
+          return;
+        } catch (err) {
+          if (attempt < SETTLE_RETRY_DELAYS_MS.length) {
+            await new Promise((r) => setTimeout(r, SETTLE_RETRY_DELAYS_MS[attempt]!));
+            continue;
+          }
+          // Conservative fallback: row remains RESERVED until lease expires, then converts to UNKNOWN.
+          console.warn(
+            `[ai-usage] Failed to settle reservation after ${attempt + 1} attempts:`,
+            err instanceof Error ? err.message : 'Unknown error',
+          );
+        }
       }
     };
 
@@ -378,9 +414,18 @@ export class DurableAiBudgetManager implements AiQuotaController {
     };
   }
 
-  /** No-op: durable 429 cooldowns are persisted directly by `reservation.settle({ statusCode: 429, retryAfterMs })`. */
-  recordProviderRateLimit(): void {
-    // Handled durably on the reservation row itself.
+  /**
+   * Secondary in-process cooldown safeguard for transient DB failures during HTTP 429 settlement.
+   * Primary cross-instance cooldowns are persisted durably in `ai_usage_events`.
+   */
+  recordProviderRateLimit(retryAfterMs?: number | null): void {
+    const raw =
+      typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) ? retryAfterMs : 15_000;
+    const clamped = Math.min(MAX_COOLDOWN_MS, Math.max(MIN_COOLDOWN_MS, Math.round(raw)));
+    const nextUntil = Date.now() + clamped;
+    if (nextUntil > this.localFallbackCooldownUntilMs) {
+      this.localFallbackCooldownUntilMs = nextUntil;
+    }
   }
 
   async snapshotAsync(): Promise<AiBudgetSnapshot> {

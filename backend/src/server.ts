@@ -8,6 +8,7 @@ import {
   createAiClient,
   createAiModerationConfig,
   DurableAiBudgetManager,
+  isReasoningModelName,
 } from './modules/ai/index.js';
 import { createChatRateLimiter } from './modules/chat/index.js';
 import {
@@ -190,7 +191,9 @@ async function main() {
     maxConcurrent: env.aiGlobalMaxConcurrent,
     interactiveReservedRpm: env.aiInteractiveReservedRpm,
     interactiveReservedRpd: env.aiInteractiveReservedRpd,
+    interactiveReservedTpm: env.aiInteractiveReservedTpm,
     interactiveReservedTpd: env.aiInteractiveReservedTpd,
+    interactiveReservedConcurrent: env.aiInteractiveReservedConcurrent,
   });
   // Reclaim any abandoned in-flight reservations conservatively as UNKNOWN & prune expired rows.
   const reclaimedCount = await aiBudget.reconcileAbandonedReservations();
@@ -209,17 +212,20 @@ async function main() {
   const capacity = assessCommentaryCapacity({
     simulatorIntervalMs: env.simulatorIntervalMs,
     batchSize: env.aiCommentaryBatchSize,
+    batchWaitMs: env.aiCommentaryBatchWaitMs,
     maxRequestsPerDay: env.aiGlobalMaxRequestsPerDay,
     maxTokensPerDay: env.aiGlobalMaxTokensPerDay,
     interactiveReservedRpd: env.aiInteractiveReservedRpd,
     interactiveReservedTpd: env.aiInteractiveReservedTpd,
+    isReasoningModel: isReasoningModelName(commentaryModel),
+    compactPrompt: true,
   });
   console.log(
-    `[ai] provider=${aiConfig.provider} credentials=${aiConfig.apiKey ? 'configured' : 'MISSING'} modModel=${aiConfig.moderationModel || 'MISSING'} commModel=${commentaryModel || 'MISSING'} askModel=${askModel || 'MISSING'} summaryModel=${summaryModel || 'MISSING'} commEnabled=${env.aiCommentaryEnabled} summaryEnabled=${env.aiSummaryEnabled} commBatchSize=${env.aiCommentaryBatchSize} commBatchWaitMs=${env.aiCommentaryBatchWaitMs} commMaxConcurrent=${env.aiCommentaryMaxConcurrent} commTimeoutMs=${env.aiCommentaryTimeoutMs} commMaxAttempts=${env.aiCommentaryMaxAttempts} globalRpm=${env.aiGlobalMaxRequestsPerMinute} bgRpmCap=${backgroundRpm} bgRpdCap=${capacity.backgroundRpdCap} bgTpdCap=${capacity.backgroundTpdCap} estDailySummaries=${capacity.dailyInningsSummaries}`,
+    `[ai] provider=${aiConfig.provider} credentials=${aiConfig.apiKey ? 'configured' : 'MISSING'} modModel=${aiConfig.moderationModel || 'MISSING'} commModel=${commentaryModel || 'MISSING'} askModel=${askModel || 'MISSING'} summaryModel=${summaryModel || 'MISSING'} commEnabled=${env.aiCommentaryEnabled} summaryEnabled=${env.aiSummaryEnabled} commBatchSize=${env.aiCommentaryBatchSize} effBatchSize=${capacity.effectiveBatchSize} commBatchWaitMs=${env.aiCommentaryBatchWaitMs} commMaxConcurrent=${env.aiCommentaryMaxConcurrent} commTimeoutMs=${env.aiCommentaryTimeoutMs} commMaxAttempts=${env.aiCommentaryMaxAttempts} globalRpm=${env.aiGlobalMaxRequestsPerMinute} bgRpmCap=${backgroundRpm} bgRpdCap=${capacity.backgroundRpdCap} bgTpdCap=${capacity.backgroundTpdCap} intResTpm=${env.aiInteractiveReservedTpm} intResConc=${env.aiInteractiveReservedConcurrent} estDailySummaries=${capacity.dailyInningsSummaries}`,
   );
   if (env.aiCommentaryEnabled && !capacity.supportsContinuousCoverage) {
     console.warn(
-      `[ai-capacity] WARNING: configured quota covers ~${capacity.requestCoveragePct}% of daily non-interactive requests (${capacity.backgroundRpdCap}/${capacity.dailyBatchesWithRetries + capacity.dailyInningsSummaries}, incl. ~${capacity.dailyInningsSummaries} innings summaries) and ~${capacity.tokenCoveragePct}% of estimated daily tokens (${capacity.backgroundTpdCap}/${capacity.estimatedDailyTokens + capacity.estimatedDailySummaryTokens}) at ${env.simulatorIntervalMs}ms cadence. Continuous 24/7 AI commentary requires higher provider quota or an approved sampling policy.`,
+      `[ai-capacity] WARNING: configured quota covers ~${capacity.requestCoveragePct}% of daily non-interactive requests (${capacity.backgroundRpdCap}/${capacity.totalNonInteractiveReqs}, effBatch=${capacity.effectiveBatchSize}, incl. ~${capacity.dailyInningsSummaries} innings summaries) and ~${capacity.tokenCoveragePct}% of estimated daily tokens (${capacity.backgroundTpdCap}/${capacity.totalNonInteractiveTokens}) at ${env.simulatorIntervalMs}ms cadence. Min required: ~${capacity.requiredRpm} RPM, ${capacity.totalDailyRequestsRequired} RPD, ~${capacity.requiredTpm} TPM, ${capacity.totalDailyTokensRequired} TPD.`,
     );
   }
 
@@ -240,6 +246,9 @@ async function main() {
       batchWaitMs: env.aiCommentaryBatchWaitMs,
       maxConcurrent: env.aiCommentaryMaxConcurrent,
       leaseMs: env.aiCommentaryLeaseMs,
+      maxAttempts: env.aiCommentaryMaxAttempts,
+      maxPendingBacklog: env.aiCommentaryMaxPendingBacklog,
+      matchId: DEMO_MATCH_ID,
     },
     (event) => {
       wsHub.publishCommentary(event);
