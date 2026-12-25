@@ -18,6 +18,7 @@
 'use strict';
 
 const SHELL_CACHE_PREFIX = 'krikbuzz-shell-';
+const SHELL_META_CACHE_KEY = '/__krikbuzz_shell_meta__';
 const SCORECARD_CACHE_PREFIX = 'krikbuzz-scorecards-';
 const SCORECARD_CACHE_NAME = 'krikbuzz-scorecards-v1';
 const MAX_CACHED_SCORECARDS = 10;
@@ -26,7 +27,13 @@ const SYNCED_AT_HEADER = 'X-Krikbuzz-Synced-At';
 const CACHE_SOURCE_HEADER = 'X-Krikbuzz-Cache-Source';
 const PUBLIC_MATCH_ID_RE = /^\/api\/matches\/([A-Za-z0-9_-]{1,64})\/scorecard$/;
 
-let activeShellCacheName = null;
+// Stamped by Vite production build (`frontend/vite.config.ts`) so each asset change produces
+// byte-different `dist/sw.js` output and survives SW idle termination/restart immediately.
+const EMBEDDED_SHELL_VERSION = null;
+
+let activeShellCacheName = EMBEDDED_SHELL_VERSION
+  ? `${SHELL_CACHE_PREFIX}${EMBEDDED_SHELL_VERSION}`
+  : null;
 
 // ============================================================================
 // B1 Push Notification Validation (preserved verbatim from Phase 13.1)
@@ -262,15 +269,42 @@ async function pruneScorecardCache(cache) {
   }
 }
 
-async function findInShellCaches(requestPath) {
+async function getSortedShellCacheKeys() {
   const keys = await caches.keys();
   const shellKeys = keys.filter((k) => k.startsWith(SHELL_CACHE_PREFIX));
-  // Prefer the newest active shell cache when known.
-  shellKeys.sort((a, b) => {
-    if (a === activeShellCacheName) return -1;
-    if (b === activeShellCacheName) return 1;
-    return b.localeCompare(a);
+  const metaList = await Promise.all(
+    shellKeys.map(async (key) => {
+      let installedAt = 0;
+      try {
+        const cache = await caches.open(key);
+        const metaRes = await cache.match(SHELL_META_CACHE_KEY);
+        if (metaRes) {
+          const meta = await metaRes.json().catch(() => null);
+          if (meta && typeof meta.installedAt === 'number' && Number.isFinite(meta.installedAt)) {
+            installedAt = meta.installedAt;
+          }
+        }
+      } catch {
+        // Ignore unreadable metadata entries and fall back to active cache name ordering.
+      }
+      return { key, installedAt };
+    }),
+  );
+
+  // Order strictly by active embedded version first, then recorded install timestamp (never by
+  // content-hash lexicographic order), with deterministic fallback only when metadata is absent.
+  metaList.sort((a, b) => {
+    if (a.key === activeShellCacheName && b.key !== activeShellCacheName) return -1;
+    if (b.key === activeShellCacheName && a.key !== activeShellCacheName) return 1;
+    if (a.installedAt !== b.installedAt) return b.installedAt - a.installedAt;
+    return a.key.localeCompare(b.key);
   });
+  return metaList.map((m) => m.key);
+}
+
+async function findInShellCaches(requestPath) {
+  if (requestPath === SHELL_META_CACHE_KEY) return null;
+  const shellKeys = await getSortedShellCacheKeys();
   for (const key of shellKeys) {
     const cache = await caches.open(key);
     const match = await cache.match(requestPath);
@@ -411,6 +445,11 @@ self.addEventListener('install', (event) => {
         if (!isValidPrecacheManifest(manifest)) {
           throw new Error('Invalid precache manifest');
         }
+        if (EMBEDDED_SHELL_VERSION && manifest.version !== EMBEDDED_SHELL_VERSION) {
+          throw new Error(
+            `Precache manifest version (${manifest.version}) does not match SW version (${EMBEDDED_SHELL_VERSION})`,
+          );
+        }
         const shellCacheName = `${SHELL_CACHE_PREFIX}${manifest.version}`;
         const cache = await caches.open(shellCacheName);
         for (const assetUrl of manifest.assets) {
@@ -420,6 +459,16 @@ self.addEventListener('install', (event) => {
           }
           await cache.put(assetUrl, assetRes);
         }
+        await cache.put(
+          SHELL_META_CACHE_KEY,
+          new Response(
+            JSON.stringify({ version: manifest.version, installedAt: Date.now() }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json; charset=utf-8' },
+            },
+          ),
+        );
         activeShellCacheName = shellCacheName;
         self.skipWaiting();
       } catch (err) {
@@ -438,18 +487,36 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     (async () => {
       const keys = await caches.keys();
-      const shellKeys = keys.filter((k) => k.startsWith(SHELL_CACHE_PREFIX));
-      let keepShell = activeShellCacheName;
-      if (!keepShell && shellKeys.length > 0) {
-        // Offline activate fallback: keep the lexicographically latest shell cache intact.
-        shellKeys.sort((a, b) => b.localeCompare(a));
-        keepShell = shellKeys[0];
+      const sortedShellKeys = await getSortedShellCacheKeys();
+      const keepShell = activeShellCacheName || sortedShellKeys[0] || null;
+      const retainedShells = new Set();
+      if (keepShell) {
+        retainedShells.add(keepShell);
+      }
+
+      // If open tabs are currently running an older bundle, keep the single immediately-previous
+      // shell cache so lazy-loaded JS chunks do not 404 before those tabs refresh.
+      let hasOpenClients = false;
+      try {
+        const windowClients = await self.clients.matchAll({
+          type: 'window',
+          includeUncontrolled: true,
+        });
+        hasOpenClients = Array.isArray(windowClients) && windowClients.length > 0;
+      } catch {
+        // Keep false when clients cannot be enumerated.
+      }
+      if (hasOpenClients) {
+        const previousShell = sortedShellKeys.find((k) => k !== keepShell);
+        if (previousShell) {
+          retainedShells.add(previousShell);
+        }
       }
 
       const deletions = [];
       for (const key of keys) {
         // Only ever delete obsolete Krikbuzz caches; never touch unrelated app caches.
-        if (key.startsWith(SHELL_CACHE_PREFIX) && key !== keepShell) {
+        if (key.startsWith(SHELL_CACHE_PREFIX) && !retainedShells.has(key)) {
           deletions.push(caches.delete(key));
         } else if (key.startsWith(SCORECARD_CACHE_PREFIX) && key !== SCORECARD_CACHE_NAME) {
           deletions.push(caches.delete(key));

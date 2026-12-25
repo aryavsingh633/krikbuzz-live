@@ -124,8 +124,17 @@ export interface CreateAppOptions {
  */
 export function createApp(options: CreateAppOptions = {}) {
   const app = express();
+  app.disable('x-powered-by');
   // Default false blocks spoofed X-Forwarded-For headers; enable explicit hop count behind Nginx.
   app.set('trust proxy', options.env?.trustProxy ?? false);
+
+  // Baseline HTTP security headers (HSTS/CSP/Permissions-Policy are configured at Nginx after TLS).
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
 
   // Bound JSON payloads to reduce accidental memory abuse.
   app.use(express.json({ limit: '64kb' }));
@@ -196,6 +205,10 @@ export function createApp(options: CreateAppOptions = {}) {
 
     app.use(
       '/api/auth',
+      (_req: Request, res: Response, next: NextFunction) => {
+        res.setHeader('Cache-Control', 'no-store');
+        next();
+      },
       createAuthRouter({
         authService,
         authenticate,

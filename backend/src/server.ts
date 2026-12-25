@@ -45,7 +45,11 @@ import {
 
 async function main() {
   const env = parseEnv(process.env);
-  const db = createDatabase(env.databaseUrl);
+  const db = createDatabase(env.databaseUrl, {
+    max: env.pgPoolMax,
+    idleTimeoutMillis: env.pgPoolIdleTimeoutMs,
+    connectionTimeoutMillis: env.pgPoolConnectionTimeoutMs,
+  });
   await db.checkConnectivity();
 
   // Idempotently seed teams/players and permanent "demo" match before serving traffic.

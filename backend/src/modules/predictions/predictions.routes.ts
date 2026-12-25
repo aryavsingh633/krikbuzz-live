@@ -69,6 +69,10 @@ export function createPredictionsRouter(deps: PredictionsRouterDeps): Router {
 
   router.post(
     '/:id/predictions',
+    (_req: Request, res: Response, next: NextFunction) => {
+      res.setHeader('Cache-Control', 'no-store');
+      next();
+    },
     deps.authenticate,
     deps.authorizeParticipant,
     submitLimiter,
@@ -76,6 +80,10 @@ export function createPredictionsRouter(deps: PredictionsRouterDeps): Router {
   );
   router.get(
     '/:id/predictions/me',
+    (_req: Request, res: Response, next: NextFunction) => {
+      res.setHeader('Cache-Control', 'no-store');
+      next();
+    },
     deps.authenticate,
     deps.authorizeParticipant,
     readLimiter,

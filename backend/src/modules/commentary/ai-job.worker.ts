@@ -44,6 +44,35 @@ export function computeRetryBackoffMs(attempt: number, random: () => number = Ma
   return Math.round(base * jitter);
 }
 
+const MIN_QUOTA_DEFERRAL_MS = 1_000;
+const MAX_QUOTA_DEFERRAL_MS = 15 * 60_000;
+const DEFAULT_MISSING_RETRY_AFTER_MS = 15_000;
+
+/**
+ * Classifies recoverable quota/rate-limit errors that must NOT consume ordinary generation
+ * retry attempts (`BUDGET_*` local quota deferrals and upstream HTTP 429 `AI_RATE_LIMITED`).
+ */
+export function isRecoverableQuotaErrorCode(errorCode: string): boolean {
+  return errorCode.startsWith('BUDGET_') || errorCode === 'AI_RATE_LIMITED';
+}
+
+/**
+ * Computes bounded backoff with jitter for recoverable quota deferrals:
+ * - Honors provider/ledger `retryAfterMs` (clamped `[1s, 15m]`) + small positive jitter (0..500ms)
+ *   to prevent synchronized thundering-herd retries across replicas.
+ * - Falls back to bounded jittered backoff (`12s–18s`) when `Retry-After` is absent.
+ */
+export function computeQuotaDeferralBackoffMs(
+  retryAfterMs: number | null,
+  random: () => number = Math.random,
+): number {
+  if (typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+    const clamped = Math.min(MAX_QUOTA_DEFERRAL_MS, Math.max(MIN_QUOTA_DEFERRAL_MS, Math.round(retryAfterMs)));
+    return clamped + Math.round(random() * 500);
+  }
+  return Math.round(DEFAULT_MISSING_RETRY_AFTER_MS * (0.8 + random() * 0.4));
+}
+
 export type CommentaryWorkerState =
   | 'DISABLED'
   | 'BLOCKED_MISSING_CREDENTIALS_OR_MODEL'
@@ -176,25 +205,26 @@ export class AiCommentaryWorker {
 
     if (result.batchErrorCode) {
       this.lastErrorCode = result.batchErrorCode;
-      const isLocalBudgetDeferral = result.batchErrorCode.startsWith('BUDGET_');
+      const isQuotaDeferral = isRecoverableQuotaErrorCode(result.batchErrorCode);
       for (const job of claimed) {
-        const backoffMs =
-          result.retryAfterMs !== null
-            ? Math.max(result.retryAfterMs, 1_000)
-            : computeRetryBackoffMs(job.attempts);
-        if (isLocalBudgetDeferral) {
-          // Local quota/concurrency deferral made NO provider call — do not burn retry attempts!
+        if (isQuotaDeferral) {
+          // Local quota limits (BUDGET_*) and upstream HTTP 429 (AI_RATE_LIMITED) are recoverable
+          // capacity deferrals — preserve ordinary generation retry attempts for real errors.
           const deferOutcome = await deferCommentaryJobWithoutAttemptPenalty(this.prisma, {
             job,
             workerId: this.workerId,
             reason: result.batchErrorCode,
-            backoffMs,
+            backoffMs: computeQuotaDeferralBackoffMs(result.retryAfterMs),
           });
           if (deferOutcome === 'DEFERRED') {
             retried += 1;
             deferred += 1;
           }
         } else {
+          const backoffMs =
+            result.retryAfterMs !== null
+              ? Math.max(result.retryAfterMs, 1_000)
+              : computeRetryBackoffMs(job.attempts);
           const outcome = await failOrRetryCommentaryJob(this.prisma, {
             job,
             workerId: this.workerId,

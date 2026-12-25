@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { PrismaClient } from '../../generated/prisma/client.js';
-import { computeRetryBackoffMs } from '../commentary/ai-job.worker.js';
+import {
+  computeQuotaDeferralBackoffMs,
+  computeRetryBackoffMs,
+  isRecoverableQuotaErrorCode,
+} from '../commentary/ai-job.worker.js';
 import {
   claimPendingInningsSummaryJobs,
   completeInningsSummaryJobAndPersist,
@@ -115,12 +119,12 @@ export class AiInningsSummaryWorker {
 
       const gen = await this.service.generateSummary(context);
       if (!gen.ok) {
-        if (gen.errorCode.startsWith('BUDGET_')) {
+        if (isRecoverableQuotaErrorCode(gen.errorCode)) {
           const didDefer = await deferInningsSummaryJobWithoutPenalty(this.prisma, {
             job,
             workerId: this.workerId,
             reasonCode: gen.errorCode,
-            delayMs: gen.retryAfterMs ?? 5_000,
+            delayMs: computeQuotaDeferralBackoffMs(gen.retryAfterMs),
           });
           if (didDefer) deferred += 1;
           continue;

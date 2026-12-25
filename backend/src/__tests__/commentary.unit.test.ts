@@ -6,8 +6,10 @@ import {
 } from '../modules/ai/index.js';
 import {
   buildCompactCommentaryInput,
+  computeQuotaDeferralBackoffMs,
   computeRetryBackoffMs,
   createCommentaryService,
+  isRecoverableQuotaErrorCode,
   parseCommentaryBatchResponse,
   shouldFlushCommentaryBatch,
   validateCommentaryFacts,
@@ -261,5 +263,25 @@ describe('commentary batch parsing & factual grounding validator', () => {
     expect(cap.supportsContinuousCoverage).toBe(false);
     expect(cap.requiredRpm).toBeGreaterThan(0);
     expect(cap.requiredTpm).toBeGreaterThan(0);
+  });
+
+  it('classifies recoverable quota/429 errors separately and applies bounded jittered deferral', () => {
+    expect(isRecoverableQuotaErrorCode('AI_RATE_LIMITED')).toBe(true);
+    expect(isRecoverableQuotaErrorCode('BUDGET_COOLDOWN_429')).toBe(true);
+    expect(isRecoverableQuotaErrorCode('BUDGET_GLOBAL_RPM_LIMIT')).toBe(true);
+    expect(isRecoverableQuotaErrorCode('AI_HTTP_ERROR')).toBe(false);
+    expect(isRecoverableQuotaErrorCode('AI_NOT_CONFIGURED')).toBe(false);
+    expect(isRecoverableQuotaErrorCode('VALIDATION_FAILED')).toBe(false);
+
+    // Honors Retry-After with small positive jitter (0..500ms).
+    expect(computeQuotaDeferralBackoffMs(4_000, () => 0)).toBe(4_000);
+    expect(computeQuotaDeferralBackoffMs(4_000, () => 1)).toBe(4_500);
+    // Clamps absurdly low/high values safely to [1s, 15m] (+ jitter).
+    expect(computeQuotaDeferralBackoffMs(100, () => 0)).toBe(1_000);
+    expect(computeQuotaDeferralBackoffMs(99_999_999, () => 0)).toBe(15 * 60_000);
+    // Bounded jittered fallback (12s-18s) when Retry-After header is absent.
+    expect(computeQuotaDeferralBackoffMs(null, () => 0)).toBe(12_000);
+    expect(computeQuotaDeferralBackoffMs(null, () => 0.5)).toBe(15_000);
+    expect(computeQuotaDeferralBackoffMs(null, () => 1)).toBe(18_000);
   });
 });

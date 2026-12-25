@@ -34,6 +34,14 @@ export const DEFERRED_BACKLOG_ERROR = 'DEFERRED_BACKLOG_PRESSURE';
 /**
  * Enqueues an idempotent COMMENTARY job INSIDE the simulator delivery transaction.
  *
+ * Deadlock-free lock ordering DAG across commentary job writers:
+ *   1. `matches` row lock (`FOR UPDATE`, acquired by simulator delivery tx only)
+ *   2. `pg_advisory_xact_lock(hashtext('ai_comm_reconcile:<matchId>'))`
+ *      (acquired by both `enqueueCommentaryJobInTx` and `reconcileDeferredCommentaryJobs`)
+ *   3. `ai_jobs` row locks
+ * Note: `claimReadyCommentaryBatchAtomic()` acquires the separate `ai_comm_batch:<matchId>` lock
+ * and never locks `matches` or `ai_comm_reconcile:<matchId>`, so no lock cycle is possible.
+ *
  * Exact durable eligibility tracking (ZERO schema migration required):
  * - When active queue depth (`PROCESSING` + non-deferred `PENDING`) is below `maxPendingBacklog`,
  *   inserts a normal immediately-runnable `PENDING` row.
@@ -51,6 +59,11 @@ export async function enqueueCommentaryJobInTx(
   payload: CommentaryJobPayload,
   options: { maxAttempts: number; maxPendingBacklog: number },
 ): Promise<boolean> {
+  // Serialize active-backlog checks with `reconcileDeferredCommentaryJobs()` for this match
+  // so concurrent simulator enqueue + worker promotion can never overshoot `maxPendingBacklog`.
+  const reconcileLockKey = `ai_comm_reconcile:${payload.matchId}`;
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${reconcileLockKey}))`;
+
   const counts = await tx.$queryRaw<Array<{ cnt: bigint }>>`
     SELECT COUNT(*)::bigint AS cnt
     FROM ai_jobs
@@ -305,7 +318,7 @@ export async function claimReadyCommentaryBatchAtomic(
             WHERE job_type = 'COMMENTARY'
               AND payload->>'matchId' = ${targetMatchId}
               AND (
-                (status = 'PENDING' AND run_after <= clock_timestamp())
+                (status = 'PENDING' AND COALESCE(last_error, '') <> ${DEFERRED_BACKLOG_ERROR} AND run_after <= clock_timestamp())
                 OR (status = 'PROCESSING' AND lease_until < clock_timestamp())
               )
             ORDER BY
@@ -370,24 +383,45 @@ export async function reconcileDeferredCommentaryJobs(
   return prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
 
-    const activeRows = await tx.$queryRaw<Array<{ active_cnt: bigint; deferred_cnt: bigint }>>`
-      SELECT
-        COUNT(*) FILTER (
-          WHERE status = 'PROCESSING'
-             OR (status = 'PENDING' AND COALESCE(last_error, '') <> ${DEFERRED_BACKLOG_ERROR})
-        )::bigint AS active_cnt,
-        COUNT(*) FILTER (
-          WHERE status = 'PENDING' AND last_error = ${DEFERRED_BACKLOG_ERROR}
-        )::bigint AS deferred_cnt
+    // Split active vs deferred counts so PostgreSQL uses BOTH partial indexes:
+    // - ai_jobs_runnable_queue_idx for active_cnt (O(active))
+    // - ai_jobs_deferred_backlog_idx for deferred_cnt / promotion (O(log N + LIMIT))
+    const activeRows = await tx.$queryRaw<Array<{ active_cnt: bigint }>>`
+      SELECT COUNT(*)::bigint AS active_cnt
       FROM ai_jobs
       WHERE job_type = 'COMMENTARY'
         AND payload->>'matchId' = ${options.matchId}
+        AND (
+          status = 'PROCESSING'
+          OR (status = 'PENDING' AND COALESCE(last_error, '') <> ${DEFERRED_BACKLOG_ERROR})
+        )
     `;
     const activeCount = Number(activeRows[0]?.active_cnt ?? 0n);
-    const deferredBefore = Number(activeRows[0]?.deferred_cnt ?? 0n);
     const headroom = Math.max(0, options.maxPendingBacklog - activeCount);
-    if (headroom === 0 || deferredBefore === 0) {
-      return { promoted: 0, deferredBacklogCount: deferredBefore };
+    if (headroom === 0) {
+      const defRows = await tx.$queryRaw<Array<{ cnt: bigint }>>`
+        SELECT COUNT(*)::bigint AS cnt
+        FROM ai_jobs
+        WHERE job_type = 'COMMENTARY'
+          AND status = 'PENDING'
+          AND last_error = ${DEFERRED_BACKLOG_ERROR}
+          AND payload->>'matchId' = ${options.matchId}
+      `;
+      return { promoted: 0, deferredBacklogCount: Number(defRows[0]?.cnt ?? 0n) };
+    }
+
+    const deferredPeek = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT id
+      FROM ai_jobs
+      WHERE job_type = 'COMMENTARY'
+        AND status = 'PENDING'
+        AND last_error = ${DEFERRED_BACKLOG_ERROR}
+        AND payload->>'matchId' = ${options.matchId}
+      ORDER BY created_at ASC
+      LIMIT 1
+    `;
+    if (deferredPeek.length === 0) {
+      return { promoted: 0, deferredBacklogCount: 0 };
     }
 
     const promoteLimit = Math.min(safeLimit, headroom);
@@ -472,6 +506,9 @@ export async function reconcileMissingCommentaryJobs(
     };
   }
   return prisma.$transaction(async (tx) => {
+    const reconcileLockKey = `ai_comm_reconcile:${options.matchId}`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${reconcileLockKey}))`;
+
     const activeRows = await tx.$queryRaw<Array<{ cnt: bigint }>>`
       SELECT COUNT(*)::bigint AS cnt
       FROM ai_jobs
@@ -667,7 +704,10 @@ export async function getCommentaryEligibilitySummary(
       COUNT(*) FILTER (
         WHERE j.status = 'PENDING'
           AND COALESCE(j.last_error, '') <> ${DEFERRED_BACKLOG_ERROR}
-          AND (j.last_error IS NULL OR (j.last_error NOT LIKE 'BUDGET_%' AND j.attempts = 0))
+          AND (
+            j.last_error IS NULL
+            OR (j.last_error NOT LIKE 'BUDGET_%' AND j.last_error <> 'AI_RATE_LIMITED' AND j.attempts = 0)
+          )
       )::bigint AS pending,
       COUNT(*) FILTER (WHERE j.status = 'PROCESSING')::bigint AS processing,
       COUNT(*) FILTER (WHERE j.status = 'DONE')::bigint AS completed,
@@ -675,10 +715,13 @@ export async function getCommentaryEligibilitySummary(
         WHERE j.status = 'PENDING'
           AND COALESCE(j.last_error, '') <> ${DEFERRED_BACKLOG_ERROR}
           AND j.attempts > 0
-          AND (j.last_error IS NULL OR j.last_error NOT LIKE 'BUDGET_%')
+          AND (j.last_error IS NULL OR (j.last_error NOT LIKE 'BUDGET_%' AND j.last_error <> 'AI_RATE_LIMITED'))
       )::bigint AS retryable,
       COUNT(*) FILTER (WHERE j.status = 'FAILED')::bigint AS failed,
-      COUNT(*) FILTER (WHERE j.status = 'PENDING' AND j.last_error LIKE 'BUDGET_%')::bigint AS deferred_quota,
+      COUNT(*) FILTER (
+        WHERE j.status = 'PENDING'
+          AND (j.last_error LIKE 'BUDGET_%' OR j.last_error = 'AI_RATE_LIMITED')
+      )::bigint AS deferred_quota,
       COUNT(*) FILTER (WHERE j.status = 'PENDING' AND j.last_error = ${DEFERRED_BACKLOG_ERROR})::bigint AS deferred_backlog
     FROM ai_jobs j
     WHERE j.job_type = 'COMMENTARY'

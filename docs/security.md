@@ -29,7 +29,8 @@
 - **XSS prevention:**
   - All user-generated text (`user.name`, chat `text`, Ask the Match `question`/`answer`, AI commentary) is rendered via React JSX escaping.
   - **Forbidden:** `dangerouslySetInnerHTML`, `innerHTML`, or unsanitized HTML rendering.
-  - Nginx sets hardened security headers: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, and a minimal `Content-Security-Policy` restricting script/connect origins to `'self'` (plus `wss:` for same origin).
+  - Express disables `X-Powered-By` and sets baseline `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: strict-origin-when-cross-origin` on all responses, plus `Cache-Control: no-store` on `/api/auth/*`, `/api/matches/*/predictions*`, and `/api/push/*`.
+  - HSTS is intentionally NOT enabled on local HTTP dev. Nginx adds `Strict-Transport-Security`, `Content-Security-Policy` (restricting script/connect origins to `'self'` plus `wss:` for same origin), and `Permissions-Policy: microphone=(self)` (required for B3 voice Ask) once TLS is configured.
 
 ---
 
@@ -51,7 +52,9 @@
 | `POST /api/matches/:id/chat` | **5 msgs / 10s per `userId`** | In-memory synchronous rolling window (reserves before async DB/AI; counts `422`/`503`) | `429 Too Many Requests` + `Retry-After` |
 | `GET /api/matches/:id/chat` | 120 req / 60s per IP | Independent in-memory rolling window | `429` + `Retry-After` |
 | `POST /api/auth/login` & `signup` | 15 req / 60s per IP | In-memory rolling window | `429` |
-| `POST /api/matches/:id/ask` | **10 req / 60s per IP + concurrent cap** (max `2` in-flight/IP, max `2` Groq / `10` OpenRouter global) | In-memory rolling window + active counter + shared `AiBudgetManager` (`ask` interactive priority) | `429` + `Retry-After` |
+| `POST /api/matches/:id/ask` | **10 req / 60s per IP + concurrent cap** (max `2` in-flight/IP per replica, max `2` Groq / `10` OpenRouter global per replica) | Redis rolling window (`REDIS_ENABLED=true`) + per-process defense-in-depth concurrency guard (`createAskConcurrencyGuard`) + durable PostgreSQL `DurableAiBudgetManager` (`ask` interactive priority) | `429` + `Retry-After` |
+
+*F-09 note:* Because `createAskConcurrencyGuard()` is per-process in-memory, `N` backend replicas permit up to `N × AI_ASK_MAX_CONCURRENT_PER_IP` concurrent HTTP holds per IP as defense-in-depth; global rate limits (Redis) and global AI token/request/concurrency quotas (PostgreSQL `ai_usage_events`) remain strictly coordinated across all replicas.
 | Global API fallback | 120 req / 60s per IP (excluding WS/health) | Lightweight middleware | `429` |
 
 *Use `app.set('trust proxy', 1)` behind Nginx so `req.ip` reflects the real client IP from `X-Forwarded-For` rather than `127.0.0.1`.*

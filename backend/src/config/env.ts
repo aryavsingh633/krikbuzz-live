@@ -4,6 +4,9 @@ export interface AppEnv {
   nodeEnv: NodeEnv;
   port: number;
   databaseUrl: string;
+  pgPoolMax: number;
+  pgPoolIdleTimeoutMs: number;
+  pgPoolConnectionTimeoutMs: number;
   jwtSecret: string;
   jwtExpiresIn: string;
   jwtIssuer: string;
@@ -138,6 +141,24 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
   }
 
   const port = parsePositiveInt(raw.PORT, 4000, 'PORT', 1, 65535, errors);
+
+  const pgPoolMax = parsePositiveInt(raw.PG_POOL_MAX, 10, 'PG_POOL_MAX', 1, 100, errors);
+  const pgPoolIdleTimeoutMs = parsePositiveInt(
+    raw.PG_POOL_IDLE_TIMEOUT_MS,
+    30_000,
+    'PG_POOL_IDLE_TIMEOUT_MS',
+    1_000,
+    300_000,
+    errors,
+  );
+  const pgPoolConnectionTimeoutMs = parsePositiveInt(
+    raw.PG_POOL_CONNECTION_TIMEOUT_MS,
+    5_000,
+    'PG_POOL_CONNECTION_TIMEOUT_MS',
+    500,
+    60_000,
+    errors,
+  );
 
   const databaseUrl = (raw.DATABASE_URL ?? '').trim();
   if (!databaseUrl) {
@@ -791,6 +812,9 @@ export function parseEnv(raw: NodeJS.ProcessEnv): AppEnv {
     nodeEnv: rawNodeEnv as NodeEnv,
     port,
     databaseUrl,
+    pgPoolMax,
+    pgPoolIdleTimeoutMs,
+    pgPoolConnectionTimeoutMs,
     jwtSecret: trimmedSecret,
     jwtExpiresIn,
     jwtIssuer,

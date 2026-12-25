@@ -32,6 +32,10 @@ export interface CreatePushRouterOptions {
  */
 export function createPushRouter(options: CreatePushRouterOptions): Router {
   const router = Router();
+  router.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
   const readGuards: Array<(req: Request, res: Response, next: NextFunction) => void> = [];
   if (options.readRateLimit) readGuards.push(options.readRateLimit);
   const writeGuards: Array<(req: Request, res: Response, next: NextFunction) => void> = [];

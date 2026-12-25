@@ -13,7 +13,8 @@ flowchart LR
     Nginx -->|"/api/*"| Backend["Backend Container\n(Express + ws + Sim + AI Worker)"]
     Nginx -->|"/ws (Upgrade)"| Backend
     Backend -->|"TCP 5432 (internal net)"| PG[("PostgreSQL 16 Container\n(Persistent EBS Volume)")]
-    Backend -->|"Outbound HTTPS"| OR["OpenRouter API"]
+    Backend -->|"TCP 6379 (internal net, multi-replica)"| Redis[("Redis 7 Container\n(G1 Pub/Sub + Rate Limits)")]
+    Backend -->|"Outbound HTTPS"| AI["Configured AI Provider\n(Groq or OpenRouter)"]
 ```
 
 - **Single public origin** (e.g., `https://krikbuzz.yourdomain.com`):
@@ -32,7 +33,7 @@ flowchart LR
 | **OS** | Ubuntu Server 24.04 LTS | Ubuntu Server 24.04 LTS |
 | **Storage** | 20–30 GB gp3 EBS | 40 GB gp3 EBS |
 | **Security Group** | Inbound: `22` (your IP only), `80`, `443` | Same |
-| **Rough Monthly Cost** | ~$15–20/mo (AWS Free Tier may lower first year) | ~$30–35/mo *(excl. OpenRouter API)* |
+| **Rough Monthly Cost** | ~$15–20/mo (AWS Free Tier may lower first year) | ~$30–35/mo *(excl. AI provider API)* |
 
 ### Storage Growth Estimates (Pre-Measurement — Verify in Phase 10)
 All figures below are **rough pre-measurement planning estimates** assuming 2.0s/ball (`~43,200` deliveries/day, `~170` cycles/day). Actual sizes will be measured in Phase 10 with `pg_total_relation_size()` after running sustained traffic.
@@ -66,28 +67,62 @@ All figures below are **rough pre-measurement planning estimates** assuming 2.0s
 
 *All services join an internal Docker network `krikbuzz_net`; only `nginx` publishes host ports `80` and `443`.*
 
-### Essential Production Environment Variables
-- `NODE_ENV=production`, `PORT=4000`
-- `DATABASE_URL=postgresql://...` (strong random password)
-- `JWT_SECRET` (generated with `openssl rand -base64 48`)
-- `CORS_ORIGINS=https://<domain>`, `WS_ALLOWED_ORIGINS=https://<domain>`
-- Vite dev proxy (`frontend/vite.config.ts`) forwards both `/api` and `/ws` (`ws: true`) to `http://127.0.0.1:4000`, matching single-origin production routing behind Nginx.
-- `SIMULATOR_INTERVAL_MS=2000`, `SIMULATOR_ENABLED=true`
-- `OPENROUTER_API_KEY`, `AI_COMMENTARY_MODEL`, `AI_MODERATION_MODEL`, `AI_ASK_MODEL`, `AI_COMMENTARY_ENABLED`, `AI_COMMENTARY_MAX_RPM`
-- `ADMIN_EMAIL`, `ADMIN_PASSWORD` (used during initial seed only)
+### Essential Environment Variables (Dev vs Production)
 
-### Pre-Deployment AI Status & Remaining Provider Capacity Requirement (Phase 10 Hardening)
+*(All names match `backend/src/config/env.ts` and `backend/.env.example`.)*
+
+| Variable | Local Development Default | Production Recommendation |
+|---|---|---|
+| `NODE_ENV` / `PORT` | `development` / `4000` | `production` / `4000` |
+| `DATABASE_URL` | Local Postgres (`127.0.0.1:5434/krikbuzz_dev`) | Private Docker/VPC Postgres with strong random password |
+| `PG_POOL_MAX` | `10` (`1..100`) | `10`–`15` per replica *(see connection math below)* |
+| `PG_POOL_IDLE_TIMEOUT_MS` | `30000` | `30000` |
+| `PG_POOL_CONNECTION_TIMEOUT_MS` | `5000` | `5000` |
+| `JWT_SECRET` | Random ≥32-byte secret | `openssl rand -base64 48` (never placeholder) |
+| `TRUST_PROXY` | `false` | `1` (single Nginx reverse proxy hop) |
+| `WS_ALLOWED_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | `https://<domain>` *(no `CORS_ORIGINS` var is used; single-origin Nginx serves SPA + `/api` + `/ws`)* |
+| `SIMULATOR_ENABLED` / `SIMULATOR_INTERVAL_MS` | `true` / `2000` | `true` / `2500` *(validated max `2500` to keep healthy cadence ≤3s; `2000` default)* |
+| `SIMULATOR_LEASE_DURATION_MS` / `SIMULATOR_LEASE_RENEW_INTERVAL_MS` | `10000` / `3000` | `10000` / `3000` *(see failover trade-off note below)* |
+| `REDIS_ENABLED` / `REDIS_URL` | `false` / `redis://127.0.0.1:6379` | `true` (required for ≥2 replicas) / internal Redis URL |
+| `REDIS_KEY_PREFIX` / `REDIS_RATE_LIMIT_FAIL_OPEN` | `krikbuzz:dev` / `false` | `krikbuzz:prod` / `false` *(env validation forbids `true` in production)* |
+| `AI_PROVIDER` | `groq` *(or `openrouter`)* | `groq` or `openrouter` (with paid/higher quota for 24/7 commentary) |
+| Provider keys & models | `GROQ_API_KEY` + `GROQ_{MODERATION,COMMENTARY,ASK,SUMMARY}_MODEL` *(or `OPENROUTER_*` equivalents)* | Same names, server-side only (never `VITE_*`) |
+| Global durable AI limits | `AI_GLOBAL_MAX_REQUESTS_PER_MINUTE=25`, `AI_GLOBAL_MAX_REQUESTS_PER_DAY=900`, `AI_GLOBAL_MAX_TOKENS_PER_MINUTE=7000`, `AI_GLOBAL_MAX_TOKENS_PER_DAY=180000`, `AI_GLOBAL_MAX_CONCURRENT=2` | Match actual provider tier limits across all replicas |
+| Interactive AI reserves | `AI_INTERACTIVE_RESERVED_RPM=10`, `RPD=300`, `TPM=1500`, `TPD=40000`, `CONCURRENT=1` (`< AI_GLOBAL_MAX_CONCURRENT`) | Reserve headroom for fail-closed moderation + Ask |
+| Commentary worker | `AI_COMMENTARY_ENABLED=false`, `AI_COMMENTARY_BATCH_SIZE=5`, `AI_COMMENTARY_BATCH_WAIT_MS=10500`, `AI_COMMENTARY_MAX_PENDING_BACKLOG=200`, `AI_COMMENTARY_LEASE_MS=60000` | Enable only once provider quota supports continuous load |
+| Innings summary worker | `AI_SUMMARY_ENABLED=true`, `AI_SUMMARY_TIMEOUT_MS=15000`, `AI_SUMMARY_MAX_ATTEMPTS=3`, `AI_SUMMARY_LEASE_MS=60000`, `AI_SUMMARY_POLL_INTERVAL_MS=1500` | Keep enabled when quota allows (~320–383/day) |
+| Ask limits | `AI_ASK_TIMEOUT_MS=10000`, `AI_ASK_MAX_CONCURRENT_GLOBAL=2`, `AI_ASK_MAX_CONCURRENT_PER_IP=2`, `AI_ASK_RATE_LIMIT_PER_IP_PER_MINUTE=10` | Tune per replica *(note F-09 per-process Ask concurrency guard)* |
+| Web Push (B1) | `PUSH_ENABLED=false` | `true` with `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` |
+| Initial admin seed | `ADMIN_EMAIL`, `ADMIN_NAME`, `ADMIN_PASSWORD` *(CLI only)* | Used only by one-time `npm run admin:init` |
+
+- Vite dev proxy (`frontend/vite.config.ts`) forwards both `/api` and `/ws` (`ws: true`) to `http://127.0.0.1:4000`, matching single-origin production routing behind Nginx.
+
+### PostgreSQL Connection Pool Sizing (F-08)
+Total required PostgreSQL connections:
+`(replicas × PG_POOL_MAX) + migration_connections + admin_cli_connections + postgres_maintenance`
+
+- **Local dev (1 replica):** `1 × 10 + 2 + 2 + 3 = ~17` connections (fits PostgreSQL default `max_connections=100`).
+- **Production (2 replicas):** `2 × 10 + 2 (migrate deploy) + 3 (admin/psql/backups) + 5 (superuser/maintenance) = ~30` connections (leaving ~70% headroom on default `max_connections=100`).
+- Graceful shutdown calls `prisma.$disconnect()` followed by `pool.end()` so restarting containers do not leak sockets.
+
+### Simulator Failover Lease Trade-Offs
+- In our Phase 14.1 abrupt `SIGKILL` failover test (run with `leaseDurationMs=6000`, `leaseRenewIntervalMs=1500`), takeover produced a **`7,468 ms`** delivery gap during the crash window (while healthy-operation 10-minute `2,500 ms` soak test achieved `0` gaps > `3,000 ms`, max DB commit gap `2,515 ms`).
+- Production defaults remain **`SIMULATOR_LEASE_DURATION_MS=10000`** and **`SIMULATOR_LEASE_RENEW_INTERVAL_MS=3000`** (`renew * 2 < duration`) because shrinking leases aggressively risks false lease expiration during Node.js GC pauses or transient DB latency spikes (fencing prevents duplicate balls, but unnecessary leader churn still interrupts cadence and adds DB contention).
+- On low-latency VPC PostgreSQL, `6000 / 1500` can reduce abrupt failover gaps to ~`6–8s` (vs ~`10–13s` at `10000 / 3000`), but **no lease setting guarantees ≤3s uninterrupted cadence during an abrupt leader crash**.
+
+### Pre-Deployment AI Status & Provider Capacity Requirement
 - **Durable AI quota accounting — IMPLEMENTED:** `DurableAiBudgetManager` persists reservations, actual tokens, failed calls, retries, HTTP 429 cooldowns, and conservative `UNKNOWN` crash recoveries in PostgreSQL `ai_usage_events` (migration `20261223195939_add_durable_ai_usage_events`).
-- **Continuous commentary capacity math (`2.0s` cadence, `batchSize=5`):**
-  - Daily deliveries: `86,400 / 2 = 43,200` deliveries/day.
-  - Daily commentary batches: `43,200 / 5 = 8,640` requests/day (~`9,504` with 10% retry overhead).
-  - Estimated daily commentary tokens (`280 + batchSize * 160 = 1,080` tokens/batch, matching `createCommentaryService` estimator): **~10.26M tokens/day** (before interactive moderation and Ask traffic).
-  - **Gap vs. Groq free tier (`30 RPM`, `1,000 RPD`, `8,000 TPM`, `200,000 TPD`, reserving `300 RPD` / `40,000 TPD` interactive):** Free-tier background reserve (`600 RPD` / `140,000 TPD`) covers **`6.3%` of daily batches** and **`1.4%` of estimated daily tokens**. Startup diagnostics (`assessCommentaryCapacity`) now log this shortfall explicitly when commentary is enabled.
-  - **Practical options (approval required before changing provider/billing):**
-    1. *Paid tier / higher quota* sized for ≥10,000 RPD & ≥11M+ TPD (keeps 100% live AI commentary coverage).
-    2. *Approved sampling policy* (e.g., key moments: wickets, boundaries, end-of-over summaries) while keeping free-tier reserves for moderation and Ask.
-    3. *Larger batch size* (`batchSize=10` halves RPD to ~4,320/day, still above free-tier RPD/TPD).
-  - Never silently sample deliveries or substitute deterministic play-by-play text as AI commentary.
+- **Continuous commentary capacity math (separating measured benchmark calls vs daily estimates):**
+  - *Measured 5-ball live Groq benchmark (Part 3, 1 batch per model — not a proof of sustained reliability):*
+    - `qwen/qwen3.8-27b`: `431` in / `162` out / **`593` total tokens** (`118.6` tok/ball), `1,277 ms`, `5/5` valid.
+    - `openai/gpt-oss-20b`: `547` in / `144` out (`10` reasoning) / **`691` total tokens** (`138.2` tok/ball), `1,457 ms`, `5/5` valid.
+    - `llama-3.1-8b-instant`: HTTP `404` on the current Groq account (unavailable).
+  - *Estimated daily load at `SIMULATOR_INTERVAL_MS=2500`, `batchSize=5`, ~`117.1` balls/innings (~`295` innings/day):*
+    - Deliveries: `34,560`/day → `6,912` commentary batches/day (+ ~`10%` retry ≈ `7,603` RPD) + `~295` innings summaries ≈ **`~8,229` non-interactive RPD** (incl. margin).
+    - Extrapolated daily tokens (with `1.1×` retry): **`~4.82M` TPD** (`qwen/qwen3.8-27b`) to **`~5.57M` TPD** (`openai/gpt-oss-20b`), plus interactive moderation & Ask reserves.
+  - *Estimated daily load at default `SIMULATOR_INTERVAL_MS=2000`, `batchSize=5`:* `43,200` balls/day → `8,640` batches/day (~`9,504` w/ retries) → **`~6.0M–7.0M+` TPD** before interactive traffic.
+  - **Gap vs. Groq free tier (`30 RPM`, `1,000 RPD`, `8,000 TPM`, `200,000 TPD`):** Continuous 24/7 AI commentary **cannot** run on the current free-tier quota (`1,000 RPD` / `200,000 TPD`). Keep `AI_COMMENTARY_ENABLED=false` on free-tier keys outside bounded tests; paid/higher-quota capacity is required for continuous production commentary.
+  - **Deferred queue storage growth:** When commentary is enabled during sustained quota exhaustion, durable `DEFERRED_BACKLOG_PRESSURE` rows in `ai_jobs` grow at roughly **`~38–47 MB/day`** at `2.0s` cadence (**`~30–38 MB/day`** at `2.5s` cadence) until quota recovers and jobs drain.
 
 ---
 
@@ -102,7 +137,14 @@ All figures below are **rough pre-measurement planning estimates** assuming 2.0s
   - `proxy_set_header X-Forwarded-Proto $scheme;`
   - `proxy_read_timeout 3600s;` and `proxy_send_timeout 60s;` (prevents Nginx from dropping idle WS connections at the 60s default!).
   - Disable buffering for `/ws` (`proxy_buffering off;`).
-- Add security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Strict-Transport-Security` once HTTPS works, minimal CSP).
+- Express already disables `X-Powered-By` and sends baseline `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: strict-origin-when-cross-origin` on all API responses, plus `Cache-Control: no-store` on `/api/auth/*`, `/api/matches/*/predictions*`, and `/api/push/*`.
+- **Do NOT enable HSTS unconditionally on local HTTP development.** Configure TLS-only headers in Nginx once HTTPS certificates are active:
+  - `Strict-Transport-Security "max-age=31536000; includeSubDomains" always;` *(after HTTPS is verified)*
+  - `Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' wss:; worker-src 'self'; manifest-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'" always;`
+  - `Permissions-Policy "microphone=(self), camera=(), geolocation=()" always;` *(preserves same-origin B3 voice Ask while denying unrelated sensors)*
+- **PWA & Service Worker Nginx rules:**
+  - Serve `/sw.js` (`application/javascript`), `/precache-manifest.json` (`application/json`), and `/manifest.webmanifest` (`application/manifest+json`) with `Cache-Control: no-cache` so browsers always detect versioned `dist/sw.js` updates cleanly.
+  - Serve hashed static assets under `/assets/*` with `Cache-Control: public, max-age=31536000, immutable`.
 
 ---
 
@@ -147,4 +189,5 @@ All figures below are **rough pre-measurement planning estimates** assuming 2.0s
    - **B2 Offline PWA Scorecard Serving Requirements:** Nginx must serve `/sw.js`, `/precache-manifest.json`, and `/manifest.webmanifest` with `Cache-Control: no-cache` (so browsers always detect updated builds cleanly), correct MIME types (`application/javascript`, `application/json`, `application/manifest+json`), and HTTPS enabled. Immutable hashed files under `/assets/*` may safely use long-lived `Cache-Control: public, max-age=31536000, immutable`. No additional backend environment variables, databases, or services are required for B2.
    - **B2 Known Limitations:** Offline viewing covers only the app shell and previously visited public match summaries / scorecards (up to 10 matches). Unvisited matches, live WebSocket streaming, authentication, predictions, chat, Ask the Match, push subscription mutations, and admin simulation actions require network connectivity. No offline write queuing is performed.
    - **B3 Voice Ask HTTPS & Browser Notes:** No extra backend environment variables, dependencies, or Nginx routes are required for B3. Microphone access and `SpeechRecognition` require HTTPS in production (`localhost` is treated as secure in local dev). Ensure no `Permissions-Policy: microphone=()` header blocks same-origin microphone access if restrictive security headers are added later (use `microphone=(self)` if explicitly set). Supported on modern Chromium/Edge and Safari; browsers without `SpeechRecognition` automatically fall back to text input.
-   - **AI Capacity Hardening Config:** Explicitly configure `AI_GLOBAL_MAX_TOKENS_PER_DAY`, `AI_INTERACTIVE_RESERVED_TPM`, `AI_INTERACTIVE_RESERVED_TPD`, and `AI_INTERACTIVE_RESERVED_CONCURRENT` (`< AI_GLOBAL_MAX_CONCURRENT`, or `0` for explicit shared degraded mode) alongside `AI_COMMENTARY_BATCH_SIZE` and an aligned `AI_COMMENTARY_BATCH_WAIT_MS` (e.g., `10500` ms for batch size `5` at `2000–2500` ms cadence). Monitor `ai_jobs` table growth when AI commentary is enabled under sustained quota exhaustion (~`38–47 MB/day` for `DEFERRED_BACKLOG_PRESSURE` rows). Keep `AI_COMMENTARY_ENABLED=false` on free-tier keys outside bounded approved tests; continuous 24/7 commentary requires paid/higher-quota capacity (~`3.89M–8.06M TPD`, ~`4,427–10,210 RPD` depending on model and batch size). Use `src/scripts/benchmark-commentary.ts` (`RUN_LIVE_AI_BENCHMARK=true`, max `3` requests) for approved model comparisons and `src/scripts/recover-ai-jobs.ts` (dry-run default) for bounded historical job recovery.
+   - **AI Capacity Hardening Config:** Explicitly configure `AI_GLOBAL_MAX_TOKENS_PER_DAY`, `AI_INTERACTIVE_RESERVED_TPM`, `AI_INTERACTIVE_RESERVED_TPD`, and `AI_INTERACTIVE_RESERVED_CONCURRENT` (`< AI_GLOBAL_MAX_CONCURRENT`, or `0` for explicit shared degraded mode) alongside `AI_COMMENTARY_BATCH_SIZE` and an aligned `AI_COMMENTARY_BATCH_WAIT_MS` (e.g., `10500` ms for batch size `5` at `2000–2500` ms cadence). Monitor `ai_jobs` table growth when AI commentary is enabled under sustained quota exhaustion (~`38–47 MB/day` at `2.0s` / ~`30–38 MB/day` at `2.5s` for `DEFERRED_BACKLOG_PRESSURE` rows). Keep `AI_COMMENTARY_ENABLED=false` on free-tier keys outside bounded approved tests; continuous 24/7 commentary requires paid/higher-quota capacity (~`4.82M–5.57M TPD` / ~`8,229 RPD` extrapolated from Part 3 Groq benchmark at `2.5s`, batch `5`). Use `src/scripts/benchmark-commentary.ts` (`RUN_LIVE_AI_BENCHMARK=true`, max `3` requests) for approved model comparisons and `src/scripts/recover-ai-jobs.ts` (dry-run default) for bounded historical job recovery.
+   - **F-09 Per-Process Ask Concurrency Guard:** `createAskConcurrencyGuard()` remains an in-memory per-process defense-in-depth cap. Across `N` backend replicas, one IP can hold up to `N × AI_ASK_MAX_CONCURRENT_PER_IP` in-flight Ask HTTP requests simultaneously before the shared Redis IP rate limiter (`AI_ASK_RATE_LIMIT_PER_IP_PER_MINUTE`) and global durable PostgreSQL AI budget (`DurableAiBudgetManager`) enforce strict global limits.

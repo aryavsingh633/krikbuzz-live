@@ -68,6 +68,8 @@ function createMockCacheStorage() {
 function loadServiceWorker(options: {
   origin?: string;
   fetchImpl: typeof fetch;
+  embeddedVersion?: string;
+  windowClients?: Array<{ url: string; focus?: () => void; navigate?: (url: string) => Promise<unknown> }>;
 }) {
   const origin = options.origin ?? 'https://krikbuzz.test';
   const listeners = new Map<string, Array<(event: unknown) => void>>();
@@ -76,7 +78,7 @@ function loadServiceWorker(options: {
   const claim = vi.fn(async () => undefined);
   const showNotification = vi.fn(async () => undefined);
   const openWindow = vi.fn(async () => undefined);
-  const matchAll = vi.fn(async () => []);
+  const matchAll = vi.fn(async () => options.windowClients ?? []);
 
   const self = {
     location: { origin },
@@ -102,7 +104,13 @@ function loadServiceWorker(options: {
     clearTimeout,
   });
 
-  const code = readFileSync(SW_PATH, 'utf8');
+  const rawCode = readFileSync(SW_PATH, 'utf8');
+  const code = options.embeddedVersion
+    ? rawCode.replace(
+        'const EMBEDDED_SHELL_VERSION = null;',
+        `const EMBEDDED_SHELL_VERSION = ${JSON.stringify(options.embeddedVersion)};`,
+      )
+    : rawCode;
   vm.runInContext(code, context);
 
   async function dispatchWaitUntil(type: string, eventInit: Record<string, unknown> = {}) {
@@ -501,5 +509,99 @@ describe('Phase 13.2 (B2) — Service Worker Execution Behavior', () => {
     const navRes = await sw.dispatchFetch(navReq).promise!;
     expect(navRes.status).toBe(200);
     expect(await navRes.text()).toContain('Krikbuzz');
+  });
+
+  it('restores active shell cache immediately from embedded version after SW restart', async () => {
+    const sw = loadServiceWorker({
+      embeddedVersion: 'deadbeef0001',
+      fetchImpl: async () => {
+        const mockRes = new Response('console.log("lazy")', {
+          status: 200,
+          headers: { 'Content-Type': 'application/javascript' },
+        });
+        // Node's Response defaults `type` to 'default'; browsers set 'basic' for same-origin fetches.
+        Object.defineProperty(mockRes, 'type', { value: 'basic' });
+        return mockRes;
+      },
+    });
+
+    // No install event fired (simulates browser waking an idle/terminated SW).
+    const res = await sw.dispatchFetch(
+      new Request('https://krikbuzz.test/assets/lazy-chunk-123.js'),
+    ).promise!;
+    expect(res.status).toBe(200);
+    const cache = sw.store.get(`${SHELL_CACHE_PREFIX}deadbeef0001`);
+    expect(cache).toBeDefined();
+    expect(cache!.has('/assets/lazy-chunk-123.js')).toBe(true);
+  });
+
+  it('rejects install when precache-manifest.json version disagrees with embedded SW version', async () => {
+    const sw = loadServiceWorker({
+      embeddedVersion: 'build-aaa111',
+      fetchImpl: async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url === '/precache-manifest.json') {
+          return new Response(
+            JSON.stringify({ version: 'build-bbb222', assets: ['/'] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/html' } });
+      },
+    });
+
+    await expect(sw.dispatchWaitUntil('install')).rejects.toThrow(/does not match SW version/);
+    expect(sw.skipWaiting).not.toHaveBeenCalled();
+  });
+
+  it('orders shell caches by install timestamp (not hex) and preserves previous shell for open clients', async () => {
+    const sw = loadServiceWorker({
+      embeddedVersion: '0000newer',
+      windowClients: [{ url: 'https://krikbuzz.test/matches/demo' }],
+      fetchImpl: async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url === '/precache-manifest.json') {
+          return new Response(
+            JSON.stringify({ version: '0000newer', assets: ['/'] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('<html>new</html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        });
+      },
+    });
+
+    // Seed two prior caches where '1111mid' was installed MORE recently than 'ffffold'
+    // (reverse of lexicographic SHA-256 hex order).
+    const olderBucket = new Map<string, MockCacheEntry>();
+    olderBucket.set('/__krikbuzz_shell_meta__', {
+      url: '/__krikbuzz_shell_meta__',
+      response: new Response(JSON.stringify({ version: 'ffffold', installedAt: 1000 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    });
+    const prevBucket = new Map<string, MockCacheEntry>();
+    prevBucket.set('/__krikbuzz_shell_meta__', {
+      url: '/__krikbuzz_shell_meta__',
+      response: new Response(JSON.stringify({ version: '1111mid', installedAt: 2000 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    });
+    sw.store.set(`${SHELL_CACHE_PREFIX}ffffold`, olderBucket);
+    sw.store.set(`${SHELL_CACHE_PREFIX}1111mid`, prevBucket);
+    sw.store.set('unrelated-origin-cache', new Map());
+
+    await sw.dispatchWaitUntil('install');
+    await sw.dispatchWaitUntil('activate');
+
+    // Active new shell + single most recent previous shell preserved; oldest pruned; unrelated untouched.
+    expect(sw.store.has(`${SHELL_CACHE_PREFIX}0000newer`)).toBe(true);
+    expect(sw.store.has(`${SHELL_CACHE_PREFIX}1111mid`)).toBe(true);
+    expect(sw.store.has(`${SHELL_CACHE_PREFIX}ffffold`)).toBe(false);
+    expect(sw.store.has('unrelated-origin-cache')).toBe(true);
   });
 });

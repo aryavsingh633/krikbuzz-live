@@ -136,4 +136,47 @@ describe('parseEnv', () => {
     expect(shared.aiGlobalMaxConcurrent).toBe(1);
     expect(shared.aiInteractiveReservedConcurrent).toBe(0);
   });
+
+  it('validates explicit PostgreSQL pool configuration defaults and bounds (F-08)', () => {
+    const defaults = parseEnv({
+      DATABASE_URL: 'postgresql://user:pass@localhost:5434/db',
+      JWT_SECRET: VALID_SECRET,
+    });
+    expect(defaults.pgPoolMax).toBe(10);
+    expect(defaults.pgPoolIdleTimeoutMs).toBe(30_000);
+    expect(defaults.pgPoolConnectionTimeoutMs).toBe(5_000);
+
+    const custom = parseEnv({
+      DATABASE_URL: 'postgresql://user:pass@localhost:5434/db',
+      JWT_SECRET: VALID_SECRET,
+      PG_POOL_MAX: '20',
+      PG_POOL_IDLE_TIMEOUT_MS: '60000',
+      PG_POOL_CONNECTION_TIMEOUT_MS: '8000',
+    });
+    expect(custom.pgPoolMax).toBe(20);
+    expect(custom.pgPoolIdleTimeoutMs).toBe(60_000);
+    expect(custom.pgPoolConnectionTimeoutMs).toBe(8_000);
+
+    expect(() =>
+      parseEnv({
+        DATABASE_URL: 'postgresql://user:pass@localhost:5434/db',
+        JWT_SECRET: VALID_SECRET,
+        PG_POOL_MAX: '200',
+      }),
+    ).toThrow(/PG_POOL_MAX/);
+    expect(() =>
+      parseEnv({
+        DATABASE_URL: 'postgresql://user:pass@localhost:5434/db',
+        JWT_SECRET: VALID_SECRET,
+        PG_POOL_IDLE_TIMEOUT_MS: '500',
+      }),
+    ).toThrow(/PG_POOL_IDLE_TIMEOUT_MS/);
+    expect(() =>
+      parseEnv({
+        DATABASE_URL: 'postgresql://user:pass@localhost:5434/db',
+        JWT_SECRET: VALID_SECRET,
+        PG_POOL_CONNECTION_TIMEOUT_MS: '100',
+      }),
+    ).toThrow(/PG_POOL_CONNECTION_TIMEOUT_MS/);
+  });
 });

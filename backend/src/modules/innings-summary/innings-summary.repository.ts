@@ -416,7 +416,7 @@ export async function completeInningsSummaryJobAndPersist(
   });
 }
 
-/** Defers a summary job on local quota exhaustion WITHOUT incrementing attempts or failing it. */
+/** Defers a summary job on recoverable quota/429 exhaustion WITHOUT consuming retry attempts. */
 export async function deferInningsSummaryJobWithoutPenalty(
   prisma: PrismaClient,
   params: {
@@ -426,7 +426,7 @@ export async function deferInningsSummaryJobWithoutPenalty(
     delayMs: number;
   },
 ): Promise<boolean> {
-  const safeDelay = Math.max(500, Math.min(300_000, Math.round(params.delayMs)));
+  const safeDelay = Math.max(1_000, Math.min(15 * 60_000, Math.round(params.delayMs)));
   const updated = await prisma.$executeRaw`
     UPDATE ai_jobs
     SET
@@ -440,6 +440,7 @@ export async function deferInningsSummaryJobWithoutPenalty(
       AND status = 'PROCESSING'
       AND worker_id = ${params.workerId}
       AND fencing_epoch = ${params.job.fencingEpoch}
+      AND lease_until > clock_timestamp()
   `;
   return Number(updated) > 0;
 }
@@ -575,7 +576,7 @@ export async function getInningsSummariesForMatch(
       status = 'FAILED';
     } else if (job.status === 'PROCESSING') {
       status = 'PROCESSING';
-    } else if (job.last_error?.startsWith('BUDGET_')) {
+    } else if (job.last_error?.startsWith('BUDGET_') || job.last_error === 'AI_RATE_LIMITED') {
       status = 'UNAVAILABLE';
     } else {
       status = 'PENDING';

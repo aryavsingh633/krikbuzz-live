@@ -14,11 +14,16 @@ import {
   claimReadyCommentaryBatchAtomic,
   createCommentaryService,
   DEFERRED_BACKLOG_ERROR,
+  enqueueCommentaryJobInTx,
   getCommentaryEligibilitySummary,
   inspectAiJobRecovery,
   reconcileDeferredCommentaryJobs,
   recoverHistoricalAiJobs,
 } from '../modules/commentary/index.js';
+import {
+  AiInningsSummaryWorker,
+  createInningsSummaryService,
+} from '../modules/innings-summary/index.js';
 import { createRedisManager, RedisEventTransport, type RedisManager } from '../modules/redis/index.js';
 import { ensureMatchInitialized, SimulatorService } from '../modules/simulator/index.js';
 import {
@@ -609,4 +614,277 @@ describe('AI Capacity Hardening — Atomic Batching, Recovery, Quota & Benchmark
       await Promise.all([rA.close(), rB.close()]);
     }
   }, 30_000);
+
+  it('serializes concurrent enqueueCommentaryJobInTx and reconcileDeferredCommentaryJobs so active backlog never exceeds cap (F-06)', async () => {
+    const matchId = `ach-f06-${runId}`;
+    createdMatches.push(matchId);
+    await ensureMatchInitialized(db.prisma, matchId, { title: 'F-06 Concurrency', maxOvers: 20 });
+
+    const cap = 4;
+    const makePayload = (seq: number) => ({
+      matchId,
+      ballDeliveryId: randomUUID(),
+      seq,
+      cycleNumber: 1,
+      inningsNumber: 1,
+      overNumber: 1,
+      ballInOver: 1,
+      deliveryIndexInOver: 1,
+      overNotation: '0.1',
+      isLegal: true,
+      battingTeamCode: 'IND',
+      bowlingTeamCode: 'AUS',
+      batter: 'R Sharma',
+      nonStriker: 'V Kohli',
+      bowler: 'M Starc',
+      battingRuns: 1,
+      extraType: 'NONE' as const,
+      extraRuns: 0,
+      totalRuns: 1,
+      isBoundary: false,
+      isWicket: false,
+      wicketType: null,
+      dismissedPlayer: null,
+      scoreRunsAfter: seq,
+      scoreWicketsAfter: 0,
+      legalBallsAfter: seq,
+      targetRuns: null,
+      eventCode: 'SINGLE',
+      otherSquadNames: [],
+    });
+
+    // Run 8 concurrent rounds starting at activeCount = cap - 1 with deferred rows waiting.
+    for (let round = 0; round < 8; round += 1) {
+      await db.prisma.$executeRaw`DELETE FROM ai_jobs WHERE payload->>'matchId' = ${matchId}`;
+      const baseSeq = round * 100 + 1;
+      for (let i = 0; i < cap - 1; i += 1) {
+        await db.prisma.$transaction((tx) =>
+          enqueueCommentaryJobInTx(tx, makePayload(baseSeq + i), {
+            maxAttempts: 3,
+            maxPendingBacklog: cap,
+          }),
+        );
+      }
+      // Seed 2 deferred backlog rows ready for promotion.
+      for (let d = 0; d < 2; d += 1) {
+        await db.prisma.$executeRaw`
+          INSERT INTO ai_jobs (job_type, dedupe_key, payload, status, attempts, max_attempts, last_error, run_after)
+          VALUES (
+            'COMMENTARY',
+            ${`commentary:${matchId}:${baseSeq + 50 + d}`},
+            ${JSON.stringify(makePayload(baseSeq + 50 + d))}::jsonb,
+            'PENDING', 0, 3, ${DEFERRED_BACKLOG_ERROR}, clock_timestamp() + INTERVAL '365 days'
+          )
+        `;
+      }
+
+      // Race enqueue vs two concurrent reconcilers right at cap - 1 headroom = 1.
+      await Promise.all([
+        db.prisma.$transaction((tx) =>
+          enqueueCommentaryJobInTx(tx, makePayload(baseSeq + 90), {
+            maxAttempts: 3,
+            maxPendingBacklog: cap,
+          }),
+        ),
+        reconcileDeferredCommentaryJobs(db.prisma, {
+          matchId,
+          maxPendingBacklog: cap,
+          limit: 5,
+        }),
+        reconcileDeferredCommentaryJobs(db.prisma, {
+          matchId,
+          maxPendingBacklog: cap,
+          limit: 5,
+        }),
+      ]);
+
+      const activeRows = await db.prisma.$queryRaw<Array<{ cnt: bigint; total: bigint }>>`
+        SELECT
+          COUNT(*) FILTER (
+            WHERE status = 'PROCESSING'
+               OR (status = 'PENDING' AND COALESCE(last_error, '') <> ${DEFERRED_BACKLOG_ERROR})
+          )::bigint AS cnt,
+          COUNT(*)::bigint AS total
+        FROM ai_jobs
+        WHERE job_type = 'COMMENTARY'
+          AND payload->>'matchId' = ${matchId}
+      `;
+      expect(Number(activeRows[0]?.cnt ?? 0n)).toBe(cap);
+      // Every eligible job remains durably stored (cap - 1 + 2 deferred + 1 newly enqueued).
+      expect(Number(activeRows[0]?.total ?? 0n)).toBe(cap + 2);
+    }
+  });
+
+  it('defers both commentary and innings summary jobs on repeated HTTP 429 without burning retry attempts (Phase 14.1.2)', async () => {
+    const matchId = `ach-429-${runId}`;
+    createdMatches.push(matchId);
+    await ensureMatchInitialized(db.prisma, matchId, { title: 'HTTP 429 Recovery', maxOvers: 20 });
+
+    const sim = new SimulatorService(
+      db.prisma,
+      matchId,
+      { enabled: true, maxAttempts: 2, maxPendingBacklog: 10 },
+      { enabled: false, maxAttempts: 2 },
+    );
+    await sim.stepDelivery();
+
+    let mode: '429' | '401' | 'ok' = '429';
+    const mock429Client: AiClient = {
+      provider: 'groq',
+      async completeChat(req) {
+        const { AiProviderError } = await import('../modules/ai/index.js');
+        if (mode === '429') {
+          throw new AiProviderError('AI_RATE_LIMITED', 'Simulated 429', {
+            retryable: true,
+            statusCode: 429,
+            provider: 'groq',
+            safeDetail: 'PROVIDER_RATE_LIMITED',
+            retryAfterMs: 1_000,
+          });
+        }
+        if (mode === '401') {
+          throw new AiProviderError('AI_HTTP_ERROR', 'Unauthorized', {
+            retryable: false,
+            statusCode: 401,
+            provider: 'groq',
+            safeDetail: 'INVALID_API_KEY',
+          });
+        }
+        const userMsg = req.messages.find((m) => m.role === 'user')?.content ?? '';
+        const items = JSON.parse(userMsg.replace(/^<d>/, '').replace(/<\/d>$/, '')) as Array<{
+          s: number;
+          b: string;
+          bl: string;
+          bt: string;
+          r: number;
+          sc: string;
+          w?: string;
+          dp?: string;
+          x?: string;
+        }>;
+        return {
+          content: JSON.stringify({
+            c: items.map((d) => ({
+              s: d.s,
+              t: d.w
+                ? `Wicket! ${d.dp ?? d.b} is out off ${d.bl}, ${d.bt} ${d.sc}.`
+                : d.x === 'WIDE'
+                  ? `Wide ball from ${d.bl}, ${d.bt} ${d.sc}.`
+                  : `${d.b} takes ${d.r} off ${d.bl}, ${d.bt} ${d.sc}.`,
+            })),
+          }),
+          model: 'test-429-model',
+          provider: 'groq',
+          totalTokens: 120,
+        };
+      },
+    };
+
+    const commSvc = createCommentaryService({
+      client: mock429Client,
+      model: 'test-429-model',
+      timeoutMs: 5_000,
+    });
+    const commWorker = new AiCommentaryWorker(db.prisma, commSvc, {
+      enabled: true,
+      hasCredentialsAndModel: true,
+      batchSize: 5,
+      batchWaitMs: 200,
+      maxConcurrent: 1,
+      leaseMs: 30_000,
+      maxAttempts: 2,
+      matchId,
+    });
+
+    // Hit 4 consecutive HTTP 429s (> maxAttempts=2!): job MUST remain PENDING with attempts=0!
+    for (let i = 0; i < 4; i += 1) {
+      await db.prisma.$executeRaw`
+        UPDATE ai_jobs SET run_after = clock_timestamp() - INTERVAL '1 second'
+        WHERE payload->>'matchId' = ${matchId} AND job_type = 'COMMENTARY'
+      `;
+      const res = await commWorker.runOnce();
+      expect(res.claimed).toBe(1);
+      expect(res.deferred).toBe(1);
+      expect(res.failed).toBe(0);
+    }
+
+    const after429Rows = await db.prisma.$queryRaw<
+      Array<{ status: string; attempts: number; last_error: string }>
+    >`
+      SELECT status, attempts, last_error
+      FROM ai_jobs
+      WHERE payload->>'matchId' = ${matchId} AND job_type = 'COMMENTARY'
+    `;
+    expect(after429Rows[0]).toEqual({
+      status: 'PENDING',
+      attempts: 0,
+      last_error: 'AI_RATE_LIMITED',
+    });
+
+    // Eligibility summary MUST count AI_RATE_LIMITED under deferredQuota.
+    const elig = await getCommentaryEligibilitySummary(db.prisma, matchId);
+    expect(elig.deferredQuota).toBe(1);
+    expect(elig.failed).toBe(0);
+
+    // Clear 429 -> job completes cleanly and persists canonical commentary!
+    mode = 'ok';
+    await db.prisma.$executeRaw`
+      UPDATE ai_jobs SET run_after = clock_timestamp() - INTERVAL '1 second'
+      WHERE payload->>'matchId' = ${matchId} AND job_type = 'COMMENTARY'
+    `;
+    const okRes = await commWorker.runOnce();
+    expect(okRes.completed).toBe(1);
+    const commCount = await db.prisma.aiCommentary.count({ where: { matchId } });
+    expect(commCount).toBe(1);
+
+    // Permanent error (HTTP 401) MUST still fail immediately even with attempts=0.
+    await sim.stepDelivery();
+    mode = '401';
+    const failRes = await commWorker.runOnce();
+    expect(failRes.failed).toBe(1);
+    expect(failRes.deferred).toBe(0);
+
+    // Verify innings summary worker also defers on HTTP 429 without burning attempts.
+    const cycle = await db.prisma.matchCycle.findFirstOrThrow({
+      where: { matchId },
+      include: { innings: { where: { inningsNumber: 1 } } },
+    });
+    const inn = cycle.innings[0]!;
+    await db.prisma.$executeRaw`
+      UPDATE innings SET status = 'COMPLETED', completed_at = clock_timestamp() WHERE id = ${inn.id}::uuid
+    `;
+    await db.prisma.$executeRaw`
+      INSERT INTO ai_jobs (job_type, dedupe_key, payload, status, attempts, max_attempts, run_after)
+      VALUES (
+        'INNINGS_SUMMARY'::"AiJobType",
+        ${`innings-summary:${inn.id}`},
+        ${JSON.stringify({ matchId, matchCycleId: cycle.id, cycleNumber: cycle.cycleNumber, inningsId: inn.id, inningsNumber: 1, terminalSeq: 2 })}::jsonb,
+        'PENDING'::"AiJobStatus", 0, 2, clock_timestamp() - INTERVAL '1 second'
+      )
+    `;
+    mode = '429';
+    const sumWorker = new AiInningsSummaryWorker(
+      db.prisma,
+      createInningsSummaryService({ client: mock429Client, model: 'test-429-model', timeoutMs: 5_000 }),
+      { enabled: true, hasCredentialsAndModel: true, pollIntervalMs: 500, leaseMs: 30_000, matchId },
+    );
+    for (let i = 0; i < 3; i += 1) {
+      await db.prisma.$executeRaw`
+        UPDATE ai_jobs SET run_after = clock_timestamp() - INTERVAL '1 second'
+        WHERE job_type = 'INNINGS_SUMMARY' AND payload->>'matchId' = ${matchId}
+      `;
+      const sumRes = await sumWorker.runOnce();
+      expect(sumRes.deferred).toBe(1);
+      expect(sumRes.failed).toBe(0);
+    }
+    const sumJobRows = await db.prisma.$queryRaw<Array<{ status: string; attempts: number; last_error: string }>>`
+      SELECT status, attempts, last_error FROM ai_jobs
+      WHERE job_type = 'INNINGS_SUMMARY' AND payload->>'matchId' = ${matchId}
+    `;
+    expect(sumJobRows[0]).toEqual({
+      status: 'PENDING',
+      attempts: 0,
+      last_error: 'AI_RATE_LIMITED',
+    });
+  });
 });
