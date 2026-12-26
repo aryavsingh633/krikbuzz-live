@@ -253,7 +253,8 @@ describe('Homepage portal sections & scroll reveal safety', () => {
     expect(sectionsSrc).toMatch(/export function InstallAppBanner[\s\S]*?if \(installed\) return null;/);
 
     const homeSrc = readFileSync(path.join(SRC_DIR, 'pages/HomePage.tsx'), 'utf8');
-    expect(homeSrc).not.toContain('useMatchStream');
+    expect(homeSrc).toContain('useHomeMatchesStream');
+    expect(homeSrc).not.toContain('useMatchStream(');
     expect(homeSrc).not.toContain('askMatchRequest');
     expect(homeSrc).not.toContain('HTTP API Health');
 

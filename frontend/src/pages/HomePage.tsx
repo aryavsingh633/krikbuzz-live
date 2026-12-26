@@ -3,11 +3,15 @@ import { Link } from 'react-router-dom';
 import { fetchInningsSummariesRequest } from '../api/innings-summary';
 import {
   fetchMatchAnalyticsRequest,
-  fetchMatchesWithMetaRequest,
   fetchRecentBallsRequest,
   fetchScorecardWithMetaRequest,
-  type SnapshotCacheSource,
 } from '../api/matches';
+import {
+  applyHomeBallToRecentFeed,
+  applyHomeCommentaryToFeed,
+  useHomeMatchesStream,
+  type HomeBallUpdateMeta,
+} from '../hooks/useHomeMatchesStream';
 import { fetchLeaderboardRequest, type LeaderboardEntry } from '../api/predictions';
 import { AppShell } from '../components/AppShell';
 import {
@@ -33,21 +37,13 @@ import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { formatSyncedAt } from '../lib/pwa';
 import type {
   BallEvent,
+  CommentaryStreamEvent,
   InningsSummaryApiResponse,
+  InningsSummaryStreamEvent,
   MatchAnalyticsDto,
   MatchScorecard,
   MatchSummary,
 } from '../types/realtime';
-
-type MatchesState =
-  | { status: 'loading' }
-  | {
-      status: 'loaded';
-      matches: MatchSummary[];
-      source: SnapshotCacheSource;
-      syncedAt: string | null;
-    }
-  | { status: 'error'; message: string };
 
 function selectFeaturedMatch(
   matches: ReadonlyArray<MatchSummary>,
@@ -76,10 +72,16 @@ function selectFeaturedMatch(
  */
 export function HomePage() {
   const isOnline = useOnlineStatus();
-  const [matchesState, setMatchesState] = useState<MatchesState>({ status: 'loading' });
   const [selectedMatchId, setSelectedMatchId] = useState<string | null>(null);
   const selectedMatchIdRef = useRef<string | null>(null);
   selectedMatchIdRef.current = selectedMatchId;
+  const activeMatchIdRef = useRef<string>('demo');
+  const secondaryRefreshTimerRef = useRef<number | null>(null);
+  const secondaryAbortRef = useRef<AbortController | null>(null);
+  const leaderboardFetchedRef = useRef<string | null>(null);
+  const insightsFetchedRef = useRef<string | null>(null);
+  const initialSecondaryLoadedForRef = useRef<string | null>(null);
+
   const [ballsState, setBallsState] = useState<SectionAsyncState<BallEvent[]>>({
     status: 'idle',
     data: null,
@@ -107,31 +109,32 @@ export function HomePage() {
   });
 
   const matchesAbortRef = useRef<AbortController | null>(null);
-  const secondaryAbortRef = useRef<AbortController | null>(null);
-  const leaderboardFetchedRef = useRef<string | null>(null);
-  const insightsFetchedRef = useRef<string | null>(null);
 
-  const loadSecondaryMatchData = useCallback(async (match: MatchSummary) => {
+  const loadSecondaryMatchData = useCallback(async (match: MatchSummary, options?: { silent?: boolean }) => {
+    const silent = options?.silent === true;
     secondaryAbortRef.current?.abort();
     const controller = new AbortController();
     secondaryAbortRef.current = controller;
+    const requestedMatchId = match.id;
 
     const sinceSeq = Math.max(0, match.lastSeq - 8);
-    setBallsState((prev) => (prev.data ? prev : { status: 'loading', data: null, error: null }));
-    setScorecardState((prev) => (prev.data ? prev : { status: 'loading', data: null, error: null }));
-    setAnalyticsState((prev) => (prev.data ? prev : { status: 'loading', data: null, error: null }));
+    if (!silent) {
+      setBallsState((prev) => (prev.data ? prev : { status: 'loading', data: null, error: null }));
+      setScorecardState((prev) => (prev.data ? prev : { status: 'loading', data: null, error: null }));
+      setAnalyticsState((prev) => (prev.data ? prev : { status: 'loading', data: null, error: null }));
+    }
 
     const [ballsRes, scorecardRes, analyticsRes] = await Promise.allSettled([
-      fetchRecentBallsRequest(match.id, sinceSeq, undefined, controller.signal),
-      fetchScorecardWithMetaRequest(match.id, undefined, controller.signal),
-      fetchMatchAnalyticsRequest(match.id, undefined, undefined, controller.signal),
+      fetchRecentBallsRequest(requestedMatchId, sinceSeq, undefined, controller.signal),
+      fetchScorecardWithMetaRequest(requestedMatchId, undefined, controller.signal),
+      fetchMatchAnalyticsRequest(requestedMatchId, undefined, undefined, controller.signal),
     ]);
 
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted || activeMatchIdRef.current !== requestedMatchId) return;
 
     if (ballsRes.status === 'fulfilled') {
       setBallsState({ status: 'loaded', data: ballsRes.value, error: null });
-    } else {
+    } else if (!silent) {
       setBallsState({
         status: 'error',
         data: null,
@@ -141,7 +144,7 @@ export function HomePage() {
 
     if (scorecardRes.status === 'fulfilled') {
       setScorecardState({ status: 'loaded', data: scorecardRes.value.scorecard, error: null });
-    } else {
+    } else if (!silent) {
       setScorecardState({
         status: 'error',
         data: null,
@@ -154,7 +157,7 @@ export function HomePage() {
 
     if (analyticsRes.status === 'fulfilled') {
       setAnalyticsState({ status: 'loaded', data: analyticsRes.value, error: null });
-    } else {
+    } else if (!silent) {
       setAnalyticsState({
         status: 'error',
         data: null,
@@ -166,43 +169,156 @@ export function HomePage() {
     }
   }, []);
 
-  const loadMatches = useCallback(async () => {
-    matchesAbortRef.current?.abort();
-    const controller = new AbortController();
-    matchesAbortRef.current = controller;
-    setMatchesState({ status: 'loading' });
-    leaderboardFetchedRef.current = null;
-    insightsFetchedRef.current = null;
+  const refreshInsightsIfLoaded = useCallback((matchId: string) => {
+    if (!isOnline || insightsFetchedRef.current !== matchId) return;
+    void fetchInningsSummariesRequest(matchId)
+      .then((res) => {
+        if (activeMatchIdRef.current !== matchId) return;
+        setInsightsState({ status: 'loaded', data: res, error: null });
+      })
+      .catch(() => undefined);
+  }, [isOnline]);
 
-    try {
-      const result = await fetchMatchesWithMetaRequest(undefined, controller.signal);
-      if (controller.signal.aborted) return;
-      setMatchesState({
+  const refreshLeaderboardIfLoaded = useCallback((matchId: string) => {
+    if (!isOnline || leaderboardFetchedRef.current !== matchId) return;
+    void fetchLeaderboardRequest(matchId, 'all')
+      .then((res) => {
+        if (activeMatchIdRef.current !== matchId) return;
+        setLeaderboardState({ status: 'loaded', data: res.leaderboard, error: null });
+      })
+      .catch(() => undefined);
+  }, [isOnline]);
+
+  const scheduleSilentSecondaryRefresh = useCallback(
+    (match: MatchSummary) => {
+      if (!isOnline) return;
+      if (secondaryRefreshTimerRef.current !== null) return;
+      secondaryRefreshTimerRef.current = window.setTimeout(() => {
+        secondaryRefreshTimerRef.current = null;
+        if (activeMatchIdRef.current !== match.id) return;
+        void loadSecondaryMatchData(match, { silent: true });
+      }, 300);
+    },
+    [isOnline, loadSecondaryMatchData],
+  );
+
+  const handleStreamBall = useCallback(
+    (matchId: string, ball: BallEvent, meta: HomeBallUpdateMeta) => {
+      if (matchId !== activeMatchIdRef.current) return;
+      // Prepend live ball immediately into Latest Match Updates with zero HTTP calls.
+      setBallsState((prev) => ({
         status: 'loaded',
-        matches: result.matches,
-        source: result.source,
-        syncedAt: result.syncedAt,
-      });
-      const featured = selectFeaturedMatch(result.matches, selectedMatchIdRef.current);
-      if (featured) {
+        data: applyHomeBallToRecentFeed(prev.data ?? [], ball, 8),
+        error: null,
+      }));
+      // Silently coalesce scorecard/analytics refresh ONLY on meaningful boundaries (no per-ball spam).
+      if (
+        meta.overCompleted ||
+        meta.isWicket ||
+        meta.transitioned ||
+        meta.looksMatchTerminal
+      ) {
+        const currentMatch = {
+          id: matchId,
+          lastSeq: ball.seq,
+        } as MatchSummary;
+        scheduleSilentSecondaryRefresh(currentMatch);
+      }
+      if (meta.cycleChanged || meta.overCompleted) {
+        refreshLeaderboardIfLoaded(matchId);
+      }
+      if (meta.cycleChanged || meta.inningsChanged) {
+        refreshInsightsIfLoaded(matchId);
+      }
+    },
+    [scheduleSilentSecondaryRefresh, refreshLeaderboardIfLoaded, refreshInsightsIfLoaded],
+  );
+
+  const handleStreamCommentary = useCallback((matchId: string, event: CommentaryStreamEvent) => {
+    if (matchId !== activeMatchIdRef.current) return;
+    setBallsState((prev) => {
+      if (!prev.data) return prev;
+      const next = applyHomeCommentaryToFeed(prev.data, event);
+      return next === prev.data ? prev : { ...prev, data: next };
+    });
+  }, []);
+
+  const handleStreamSummary = useCallback((matchId: string, event: InningsSummaryStreamEvent) => {
+    if (matchId !== activeMatchIdRef.current) return;
+    // Update already-persisted AI insights directly from WebSocket without making any AI request.
+    setInsightsState((prev) => {
+      if (prev.data && prev.data.cycleNumber !== event.cycleNumber) return prev;
+      const nextEntry = {
+        inningsNumber: event.inningsNumber,
+        inningsId: event.summary.inningsId,
+        inningsStatus: 'COMPLETED' as const,
+        status: 'COMPLETED' as const,
+        errorCode: null,
+        attempts: 1,
+        maxAttempts: 3,
+        summary: event.summary,
+      };
+      if (!prev.data) {
+        return {
+          status: 'loaded',
+          error: null,
+          data: {
+            matchId,
+            cycleNumber: event.cycleNumber,
+            cycleStatus: 'LIVE',
+            summaries: [nextEntry],
+          },
+        };
+      }
+      const existingIdx = prev.data.summaries.findIndex(
+        (s) => s.inningsId === event.summary.inningsId || s.inningsNumber === event.inningsNumber,
+      );
+      const nextSummaries = [...prev.data.summaries];
+      if (existingIdx >= 0) nextSummaries[existingIdx] = nextEntry;
+      else nextSummaries.push(nextEntry);
+      nextSummaries.sort((a, b) => a.inningsNumber - b.inningsNumber);
+      return { status: 'loaded', error: null, data: { ...prev.data, summaries: nextSummaries } };
+    });
+  }, []);
+
+  const handleMatchesRefreshed = useCallback(
+    (matches: MatchSummary[]) => {
+      const featured = selectFeaturedMatch(matches, selectedMatchIdRef.current);
+      if (!featured) return;
+      activeMatchIdRef.current = featured.id;
+      if (initialSecondaryLoadedForRef.current !== featured.id) {
+        initialSecondaryLoadedForRef.current = featured.id;
         void loadSecondaryMatchData(featured);
       }
-    } catch (err) {
-      if (controller.signal.aborted) return;
-      setMatchesState({
-        status: 'error',
-        message: err instanceof Error ? err.message : 'Unable to load matches',
-      });
-    }
-  }, [loadSecondaryMatchData]);
+    },
+    [loadSecondaryMatchData],
+  );
+
+  const { matchesState, refresh } = useHomeMatchesStream({
+    isOnline,
+    onBallEvent: handleStreamBall,
+    onCommentaryEvent: handleStreamCommentary,
+    onInningsSummaryEvent: handleStreamSummary,
+    onMatchesRefreshed: handleMatchesRefreshed,
+  });
+
+  const loadMatches = useCallback(async () => {
+    leaderboardFetchedRef.current = null;
+    insightsFetchedRef.current = null;
+    initialSecondaryLoadedForRef.current = null;
+    await refresh();
+  }, [refresh]);
 
   useEffect(() => {
-    void loadMatches();
     return () => {
       matchesAbortRef.current?.abort();
       secondaryAbortRef.current?.abort();
+      if (secondaryRefreshTimerRef.current !== null) {
+        window.clearTimeout(secondaryRefreshTimerRef.current);
+        secondaryRefreshTimerRef.current = null;
+      }
     };
-  }, [loadMatches]);
+  }, []);
 
   const loadedMatches = matchesState.status === 'loaded' ? matchesState.matches : [];
   const featuredMatch = selectFeaturedMatch(loadedMatches, selectedMatchId);
@@ -212,7 +328,6 @@ export function HomePage() {
   const isStaleOrOffline =
     !isOnline || (matchesState.status === 'loaded' && matchesState.source === 'cache');
   const activeMatchId = featuredMatch?.id ?? 'demo';
-  const activeMatchIdRef = useRef(activeMatchId);
   activeMatchIdRef.current = activeMatchId;
 
   const handleSelectPreview = useCallback(
@@ -220,6 +335,12 @@ export function HomePage() {
       const target = loadedMatches.find((m) => m.id === matchId);
       if (!target || target.id === activeMatchId) return;
       setSelectedMatchId(matchId);
+      activeMatchIdRef.current = matchId;
+      initialSecondaryLoadedForRef.current = matchId;
+      if (secondaryRefreshTimerRef.current !== null) {
+        window.clearTimeout(secondaryRefreshTimerRef.current);
+        secondaryRefreshTimerRef.current = null;
+      }
       leaderboardFetchedRef.current = null;
       insightsFetchedRef.current = null;
       setBallsState({ status: 'loading', data: null, error: null });
