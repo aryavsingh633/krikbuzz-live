@@ -83,8 +83,17 @@ function validateNumbersForFact(
   const slashMatches = text.match(/\b\d+\/\d+\b/g) ?? [];
   let stripped = text;
 
-  // 1. Contextual target validation (Innings 1 sets totalRuns+1; Innings 2 references targetRuns).
-  //    Validates target strictly in target/chasing phrasing so a target number cannot pass as
+  // 1. Exact slash-separated scores or bowling figures (e.g., "165/6", "2/14") FIRST so
+  //    subsequent target/chase patterns never misread a score like "reached 190/6" as a target.
+  for (const fig of slashMatches) {
+    if (!fact.allowedFigures.includes(fig)) {
+      return `Unsupported figure "${fig}" for fact ${fact.factId}`;
+    }
+    stripped = stripped.replace(fig, ' ');
+  }
+
+  // 2. Contextual target validation (Innings 1 sets totalRuns+1; Innings 2 references targetRuns).
+  //    Validates target strictly in target/chase grammar so a target number cannot pass as
   //    runs scored or wickets elsewhere in the sentence.
   const expectedTarget =
     fact.expectedTargetRuns !== undefined
@@ -93,23 +102,24 @@ function validateNumbersForFact(
         ? context.snapshot.totalRuns + 1
         : null;
   if (expectedTarget !== null) {
-    const targetPattern =
-      /\b(?:target(?:\s+(?:of|was|set\s+at))?|chasing(?:\s+(?:a\s+)?target\s+of)?)\s+(\d+)\b/gi;
+    // Pattern A: verb/noun prefix followed by target number (e.g. "target of 201", "target: 201",
+    // "chased down 201", "overhauled 201", "fell short of 201", "chase of 201", "needed 201").
+    const targetAfterRe =
+      /\b(?:(?:victory\s+)?target(?:\s+(?:score\s+)?(?:of|was|is|set\s+at|stood\s+at)|:)?|chas(?:e|ed|ing)(?:\s+(?:down|a|the))?(?:\s+target(?:\s+of)?|\s+of)?|overhaul(?:ed|ing)?|surpass(?:ed|ing)?|defend(?:ed|ing)?|needed|(?:fell|falling)\s+short\s+of|passing|passed)\s+(\d+)\b(?!\/)/gi;
+    // Pattern B: target number preceding "target" or "-run target/chase" (e.g. "201 target", "201-run target").
+    const targetBeforeRe = /\b(\d+)(?:-run)?\s+(?:victory\s+)?(?:target|chase)\b/gi;
     let m: RegExpExecArray | null;
-    while ((m = targetPattern.exec(stripped)) !== null) {
+    while ((m = targetAfterRe.exec(stripped)) !== null) {
       if (Number(m[1]) !== expectedTarget) {
         return `Target claim "${m[1]}" does not match ${expectedTarget} for fact ${fact.factId}`;
       }
     }
-    stripped = stripped.replace(targetPattern, ' ');
-  }
-
-  // 2. Exact slash-separated scores or bowling figures (e.g., "165/6", "2/14").
-  for (const fig of slashMatches) {
-    if (!fact.allowedFigures.includes(fig)) {
-      return `Unsupported figure "${fig}" for fact ${fact.factId}`;
+    while ((m = targetBeforeRe.exec(stripped)) !== null) {
+      if (Number(m[1]) !== expectedTarget) {
+        return `Target claim "${m[1]}" does not match ${expectedTarget} for fact ${fact.factId}`;
+      }
     }
-    stripped = stripped.replace(fig, ' ');
+    stripped = stripped.replace(targetAfterRe, ' ').replace(targetBeforeRe, ' ');
   }
 
   // 3. Decimal over notations (e.g., "17.0", "3.2") and decimal rates (RR/SR/econ).

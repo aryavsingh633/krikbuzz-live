@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Link } from 'react-router-dom';
 import {
   fetchMyPredictionsRequest,
-  formatPointsLabel,
   PREDICTION_BUCKETS,
   PredictionApiError,
   shouldAcceptRequest,
@@ -12,6 +11,25 @@ import {
 } from '../api/predictions';
 import { useAuth } from '../context/AuthContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
+import {
+  classifyPredictionOutcome,
+  computeLoadedPredictionStats,
+  filterPredictionHistory,
+  getNextBucket,
+  getPredictionOutcomeLabel,
+  type PredictionHistoryFilter,
+  type PredictionOutcomeKind,
+} from '../lib/prediction-ui';
+import { RefreshIcon, TargetIcon } from './Icons';
+import {
+  Badge,
+  Button,
+  DataTableContainer,
+  EmptyState,
+  SkeletonCard,
+  StatCard,
+  StatusIndicator,
+} from './ui';
 
 export interface PredictionPanelProps {
   matchId: string;
@@ -19,27 +37,54 @@ export interface PredictionPanelProps {
   refreshVersion: number;
 }
 
+const BUCKET_META: Record<PredictionBucket, { label: string; hint: string }> = {
+  '0-5': { label: '0–5', hint: 'Quiet over' },
+  '6-10': { label: '6–10', hint: 'Steady scoring' },
+  '11+': { label: '11+', hint: 'Big over' },
+};
+
+const OUTCOME_TONE: Record<PredictionOutcomeKind, 'amber' | 'emerald' | 'prediction' | 'red' | 'slate'> = {
+  pending: 'slate',
+  correct: 'emerald',
+  adjacent: 'prediction',
+  incorrect: 'red',
+  voided: 'slate',
+};
+
+const HISTORY_FILTERS: ReadonlyArray<{ id: PredictionHistoryFilter; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'pending', label: 'Pending' },
+  { id: 'correct', label: 'Correct' },
+  { id: 'adjacent', label: 'Adjacent' },
+  { id: 'incorrect', label: 'Incorrect' },
+  { id: 'voided', label: 'Voided' },
+];
+
 function getEligibleKey(eligible: MyPredictionsResponse['eligible']): string | null {
   return eligible ? `${eligible.cycleNumber}:${eligible.innings}:${eligible.over}` : null;
 }
 
 /**
- * Authenticated fan prediction panel:
- * - Reads authoritative eligibility & existing prediction from GET /api/matches/:id/predictions/me.
- * - Automatically refreshes whenever `refreshVersion` bumps (over start incl. wide/no-ball,
- *   over completion, innings/cycle transition, or WS reconnect) — no manual refresh or polling.
- * - Clears previous window's confirmation banner when the eligible over advances.
- * - Submits optional `expectedCycleNumber` so stale tabs cannot predict into a newer cycle.
- * - Uses request generation guards to discard stale responses after cycle/auth changes or unmount.
+ * Competitive fan prediction dashboard preserving authoritative server eligibility & locking:
+ * - Official scoring rules verified against `predictions.scoring.ts`: Exact 10 / Adjacent 3 / Else 0.
+ * - Never shows an unreliable countdown timer; server locks on the first delivery (incl. extras).
+ * - Selection is bound to `selectionKey` so an over rollover clears stale picks instead of
+ *   silently submitting into a newer over.
+ * - Personal stats strictly reflect the *loaded* history slice (up to 10 recent entries) and
+ *   exclude pending/voided records from the accuracy denominator.
  */
 export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: PredictionPanelProps) {
   const { token, isAuthenticated } = useAuth();
   const isOnline = useOnlineStatus();
   const [data, setData] = useState<MyPredictionsResponse | null>(null);
-  const [selectedBucket, setSelectedBucket] = useState<PredictionBucket>('6-10');
+  const [selectedBucket, setSelectedBucket] = useState<PredictionBucket | null>(null);
+  const [selectionKey, setSelectionKey] = useState<string | null>(null);
+  const [historyFilter, setHistoryFilter] = useState<PredictionHistoryFilter>('all');
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [message, setMessage] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const [message, setMessage] = useState<{ kind: 'ok' | 'error' | 'warn'; text: string } | null>(
+    null,
+  );
 
   const reqIdRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -47,11 +92,15 @@ export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: Predic
   const activeAuthRef = useRef<string | null>(token);
   const activeCycleRef = useRef<number>(cycleNumber);
   const lastEligibleKeyRef = useRef<string | null>(null);
+  const bucketRefs = useRef<Array<HTMLButtonElement | null>>([]);
   activeAuthRef.current = isAuthenticated ? token : null;
   activeCycleRef.current = cycleNumber;
 
   const loadState = useCallback(async () => {
-    if (!token) return;
+    if (!token || !isOnline) {
+      setLoading(false);
+      return;
+    }
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -62,12 +111,23 @@ export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: Predic
       const result = await fetchMyPredictionsRequest(matchId, token, undefined, controller.signal);
       if (shouldAcceptRequest(reqId, reqIdRef.current)) {
         const nextEligibleKey = getEligibleKey(result.eligible);
-        // When the eligible window advances (e.g. Over 2 -> Over 3), reset the prior window's
-        // confirmation banner & in-flight submit guard so the new window renders fresh & open.
         if (lastEligibleKeyRef.current !== null && nextEligibleKey !== lastEligibleKeyRef.current) {
           submitGenRef.current += 1;
           setSubmitting(false);
-          setMessage((prev) => (prev?.kind === 'ok' ? null : prev));
+          // Clear any unsubmitted selection targeted at the previous over so it cannot leak.
+          setSelectedBucket(null);
+          setSelectionKey(null);
+          setMessage(
+            result.eligible
+              ? {
+                  kind: 'warn',
+                  text: `Previous prediction window closed. Review and pick again for Over ${result.eligible.over}.`,
+                }
+              : {
+                  kind: 'warn',
+                  text: 'Previous prediction window has closed.',
+                },
+          );
         }
         lastEligibleKeyRef.current = nextEligibleKey;
         setData(result);
@@ -85,16 +145,17 @@ export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: Predic
         setLoading(false);
       }
     }
-  }, [matchId, token]);
+  }, [matchId, token, isOnline]);
 
   useEffect(() => {
     if (!isAuthenticated || !token) {
-      // Logout / auth change immediately invalidates any in-flight private requests & state.
       reqIdRef.current += 1;
       submitGenRef.current += 1;
       lastEligibleKeyRef.current = null;
       abortRef.current?.abort();
       setData(null);
+      setSelectedBucket(null);
+      setSelectionKey(null);
       setMessage(null);
       setSubmitting(false);
       return;
@@ -105,11 +166,40 @@ export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: Predic
     };
   }, [isAuthenticated, token, cycleNumber, refreshVersion, loadState]);
 
+  const currentEligibleKey = data ? getEligibleKey(data.eligible) : null;
+  const activeSelection =
+    currentEligibleKey !== null && selectionKey === currentEligibleKey ? selectedBucket : null;
+
+  const handleSelectBucket = (bucket: PredictionBucket) => {
+    if (!currentEligibleKey) return;
+    setSelectedBucket(bucket);
+    setSelectionKey(currentEligibleKey);
+    if (message?.kind === 'warn') setMessage(null);
+  };
+
+  const handleBucketKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    const next = getNextBucket(activeSelection, PREDICTION_BUCKETS, event.key);
+    if (!next) return;
+    event.preventDefault();
+    handleSelectBucket(next);
+    const nextIdx = PREDICTION_BUCKETS.indexOf(next);
+    bucketRefs.current[nextIdx]?.focus();
+  };
+
   const handleSubmit = async () => {
-    if (!isOnline || !token || !data?.eligible || submitting) return;
+    if (!isOnline || !token || !data?.eligible || !activeSelection || submitting) return;
+    const target = data.eligible;
+    const targetKey = getEligibleKey(target);
+    if (selectionKey !== targetKey) {
+      setMessage({
+        kind: 'warn',
+        text: 'Opportunity changed. Please select a bucket for the current over.',
+      });
+      return;
+    }
+
     setSubmitting(true);
     setMessage(null);
-    const target = data.eligible;
     const myGen = submitGenRef.current + 1;
     submitGenRef.current = myGen;
     const myToken = token;
@@ -117,21 +207,23 @@ export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: Predic
       await submitPredictionRequest(matchId, token, {
         innings: target.innings,
         over: target.over,
-        bucket: selectedBucket,
+        bucket: activeSelection,
         expectedCycleNumber: target.cycleNumber,
       });
       if (
         submitGenRef.current !== myGen ||
         activeAuthRef.current !== myToken ||
         activeCycleRef.current !== target.cycleNumber ||
-        lastEligibleKeyRef.current !== getEligibleKey(target)
+        lastEligibleKeyRef.current !== targetKey
       ) {
         return;
       }
       setMessage({
         kind: 'ok',
-        text: `Locked in "${selectedBucket}" for Cycle #${target.cycleNumber}, Inn ${target.innings}, Over ${target.over}.`,
+        text: `Locked in "${activeSelection}" runs for Cycle #${target.cycleNumber}, Inn ${target.innings}, Over ${target.over}.`,
       });
+      setSelectedBucket(null);
+      setSelectionKey(null);
       await loadState();
     } catch (err) {
       if (submitGenRef.current !== myGen || activeAuthRef.current !== myToken) {
@@ -144,7 +236,7 @@ export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: Predic
             ? err.message
             : 'Prediction failed';
       setMessage({ kind: 'error', text });
-      // Always refresh authoritative eligibility after duplicate/locked/stale conflicts.
+      // Always refresh authoritative eligibility after duplicate/locked/rate-limit conflicts.
       await loadState();
     } finally {
       if (submitGenRef.current === myGen) {
@@ -153,155 +245,398 @@ export function PredictionPanel({ matchId, cycleNumber, refreshVersion }: Predic
     }
   };
 
+  const loadedStats = useMemo(
+    () => computeLoadedPredictionStats(data?.predictions ?? []),
+    [data?.predictions],
+  );
+  const filteredHistory = useMemo(
+    () => filterPredictionHistory(data?.predictions ?? [], historyFilter),
+    [data?.predictions, historyFilter],
+  );
+
   return (
-    <section
-      aria-labelledby="prediction-heading"
-      className="kb-card p-5 sm:p-6"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-pitch-800/90 pb-3">
-        <div>
-          <h2 id="prediction-heading" className="text-sm font-semibold tracking-wide text-slate-100">
-            Predict Upcoming Over
-          </h2>
-          <p className="mt-0.5 text-xs text-slate-400">
-            Locks automatically when the first delivery (including wide/no-ball) is bowled
-          </p>
+    <section aria-labelledby="prediction-heading" className="space-y-4 sm:space-y-5">
+      {/* Header */}
+      <div className="kb-card p-5 sm:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--color-border-subtle)] pb-4">
+          <div className="flex items-start gap-3">
+            <span
+              aria-hidden="true"
+              className="mt-0.5 inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--radius-control)] bg-[var(--color-accent-predict)]/14 text-[var(--color-accent-predict)]"
+            >
+              <TargetIcon className="h-5 w-5" />
+            </span>
+            <div>
+              <h2 id="prediction-heading" className="kb-heading-page text-lg sm:text-xl">
+                Over Predictions
+              </h2>
+              <p className="mt-0.5 text-xs text-[var(--color-text-secondary)]">
+                Pick the total run bucket before the over starts. Server locks on the first delivery.
+              </p>
+            </div>
+          </div>
+
+          {isAuthenticated && (
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={loading}
+              disabled={!isOnline}
+              onClick={() => void loadState()}
+            >
+              <RefreshIcon className="h-3.5 w-3.5" />
+              <span>{isOnline ? 'Refresh' : 'Offline'}</span>
+            </Button>
+          )}
         </div>
-        <span className="rounded-full border border-pitch-700 bg-pitch-950 px-2.5 py-1 text-[11px] font-medium text-slate-300">
-          Exact: 10 pts · Adjacent: 3 pts · Else: 0 pts
-        </span>
-      </div>
 
-      {!isOnline && (
-        <p
-          role="status"
-          aria-live="polite"
-          className="mt-3 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
-        >
-          Predictions require an active connection and are disabled while offline.
-        </p>
-      )}
-
-      {!isAuthenticated ? (
-        <div className="kb-card-muted mt-4 flex flex-wrap items-center justify-between gap-3 p-4">
-          <p className="text-sm text-slate-300">
-            Sign in to predict total runs in the upcoming over and climb the leaderboard.
-          </p>
-          <Link
-            to="/login"
-            className="kb-focus rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+        {!isOnline && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mt-4 rounded-[var(--radius-control)] border border-[var(--color-status-warning)]/35 bg-[var(--color-status-warning)]/10 px-3.5 py-2.5 text-xs text-[var(--color-status-warning-text)]"
           >
-            Sign in
-          </Link>
-        </div>
-      ) : loading && !data ? (
-        <p className="mt-4 text-sm text-slate-400">Loading prediction eligibility…</p>
-      ) : (
-        <div className="mt-4 space-y-4">
-          {data?.eligible ? (
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
-                <span>
-                  Target:{' '}
-                  <strong className="text-white">
-                    Cycle #{data.eligible.cycleNumber} · Innings {data.eligible.innings} · Over{' '}
-                    {data.eligible.over}
-                  </strong>
-                </span>
-                <span className="rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-0.5 font-semibold text-emerald-300">
-                  {data.existingForEligible ? 'Submitted' : 'Open'}
-                </span>
-              </div>
+            Offline — prediction submissions are disabled and stale windows cannot be submitted.
+          </div>
+        )}
 
-              {data.existingForEligible ? (
-                <p className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-200">
-                  Your pick for Over {data.eligible.over}:{' '}
-                  <strong>{data.existingForEligible.bucket}</strong> runs (
-                  {formatPointsLabel(
-                    data.existingForEligible.status,
-                    data.existingForEligible.pointsAwarded,
-                  )}
-                  )
-                </p>
-              ) : (
-                <div className="flex flex-wrap items-center gap-2">
-                  {PREDICTION_BUCKETS.map((bucket) => {
-                    const active = selectedBucket === bucket;
-                    return (
-                      <button
-                        key={bucket}
-                        type="button"
-                        onClick={() => setSelectedBucket(bucket)}
-                        aria-pressed={active}
-                        className={
-                          active
-                            ? 'kb-focus rounded-lg border border-emerald-400 bg-emerald-500/20 px-4 py-2.5 text-sm font-semibold text-emerald-200'
-                            : 'kb-focus rounded-lg border border-pitch-700 bg-pitch-850 px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-pitch-800'
-                        }
+        {!isAuthenticated ? (
+          <div className="kb-card-muted mt-4 flex flex-wrap items-center justify-between gap-4 p-5">
+            <div className="max-w-lg">
+              <p className="text-sm font-semibold text-[var(--color-text-primary)]">
+                Sign in to make over predictions
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-[var(--color-text-secondary)]">
+                Choose run buckets (0–5, 6–10, or 11+) before each upcoming over begins and earn
+                points on the live fan leaderboard.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Link
+                to="/login"
+                className="kb-focus inline-flex min-h-11 items-center rounded-[var(--radius-control)] bg-[var(--color-accent-primary)] px-4 py-2 text-xs font-semibold text-[var(--color-text-on-accent)] hover:bg-[var(--color-accent-primary-hover)]"
+              >
+                Sign in
+              </Link>
+              <Link
+                to="/signup"
+                className="kb-focus inline-flex min-h-11 items-center rounded-[var(--radius-control)] border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-4 py-2 text-xs font-semibold text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)]"
+              >
+                Create account
+              </Link>
+            </div>
+          </div>
+        ) : loading && !data ? (
+          <div className="mt-4">
+            <SkeletonCard rows={4} />
+          </div>
+        ) : (
+          <div className="mt-5 space-y-5">
+            {/* Personal stats strictly scoped to loaded history (up to 10 recent entries) */}
+            {data && data.predictions.length > 0 && (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="kb-label">Recent Activity Summary</p>
+                  <span className="text-[11px] text-[var(--color-text-secondary)]">
+                    Calculated from loaded history ({loadedStats.totalLoaded} most recent)
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                  <StatCard
+                    label="Recent Points"
+                    value={loadedStats.pointsLoaded}
+                    accent="prediction"
+                    description={`${loadedStats.settled} settled`}
+                  />
+                  <StatCard
+                    label="Exact Hits"
+                    value={loadedStats.correct}
+                    accent="primary"
+                    description="10 pts each"
+                  />
+                  <StatCard
+                    label="Adjacent"
+                    value={loadedStats.adjacent}
+                    description="3 pts each"
+                  />
+                  <StatCard
+                    label="Accuracy"
+                    value={loadedStats.accuracyPct !== null ? `${loadedStats.accuracyPct}%` : '—'}
+                    description={
+                      loadedStats.settled > 0
+                        ? `${loadedStats.correct}/${loadedStats.settled} exact (excl. pending/void)`
+                        : 'No settled picks yet'
+                    }
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Current prediction opportunity card */}
+            <div className="rounded-[var(--radius-card)] border border-[var(--color-accent-predict)]/35 bg-[var(--color-bg-base)]/80 p-4 sm:p-5">
+              {!isOnline ? (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-sm text-[var(--color-text-secondary)]">
+                    Reconnect to view open prediction opportunities and lock in a pick.
+                  </p>
+                  <StatusIndicator kind="offline" label="Offline" announce={false} />
+                </div>
+              ) : data?.eligible ? (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="kb-label text-[var(--color-accent-predict-text)]">
+                        Prediction Opportunity
+                      </p>
+                      <h3 className="mt-1 font-[var(--font-display)] text-lg font-bold text-[var(--color-text-primary)] tabular-nums">
+                        Cycle #{data.eligible.cycleNumber} · Innings {data.eligible.innings} · Over{' '}
+                        {data.eligible.over}
+                      </h3>
+                      <p className="mt-0.5 text-xs text-[var(--color-text-secondary)]">
+                        Locks when the over begins (first delivery, including wide or no-ball).
+                      </p>
+                    </div>
+                    <StatusIndicator
+                      kind={data.existingForEligible ? 'locked' : 'prediction'}
+                      label={data.existingForEligible ? 'Submitted' : 'Open'}
+                      announce={false}
+                    />
+                  </div>
+
+                  {data.existingForEligible ? (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--color-accent-primary)]/35 bg-[var(--color-accent-primary)]/10 p-3.5 text-sm">
+                      <span className="text-[var(--color-text-primary)]">
+                        Your pick for Over {data.eligible.over}:{' '}
+                        <strong className="font-[var(--font-score)] text-xl tracking-wide text-[var(--color-accent-primary-text)]">
+                          {data.existingForEligible.bucket} runs
+                        </strong>
+                      </span>
+                      <Badge
+                        tone={OUTCOME_TONE[classifyPredictionOutcome(data.existingForEligible)]}
                       >
-                        {bucket} runs
-                      </button>
-                    );
-                  })}
-                  <button
-                    type="button"
-                    onClick={() => void handleSubmit()}
-                    disabled={submitting || !isOnline}
-                    className="kb-focus ml-auto rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
-                  >
-                    {!isOnline
-                      ? 'Offline — Disabled'
-                      : submitting
-                        ? 'Submitting…'
-                        : 'Submit Prediction'}
-                  </button>
+                        {getPredictionOutcomeLabel(
+                          classifyPredictionOutcome(data.existingForEligible),
+                          data.existingForEligible.pointsAwarded,
+                        )}
+                      </Badge>
+                    </div>
+                  ) : (
+                    <div className="space-y-3.5">
+                      <div
+                        role="radiogroup"
+                        aria-label={`Select run bucket for Over ${data.eligible.over}`}
+                        className="grid grid-cols-3 gap-2.5 sm:gap-3"
+                      >
+                        {PREDICTION_BUCKETS.map((bucket, idx) => {
+                          const active = activeSelection === bucket;
+                          const meta = BUCKET_META[bucket];
+                          return (
+                            <button
+                              key={bucket}
+                              ref={(el) => {
+                                bucketRefs.current[idx] = el;
+                              }}
+                              type="button"
+                              role="radio"
+                              aria-checked={active}
+                              onClick={() => handleSelectBucket(bucket)}
+                              onKeyDown={handleBucketKeyDown}
+                              className={`kb-focus flex min-h-20 flex-col items-center justify-center rounded-[var(--radius-control)] border px-2 py-3 text-center transition ${
+                                active
+                                  ? 'border-[var(--color-accent-predict)] bg-[var(--color-accent-predict)]/18 text-[var(--color-accent-predict-text)] ring-1 ring-[var(--color-accent-predict)]/60'
+                                  : 'border-[var(--color-border-default)] bg-[var(--color-bg-card)] text-[var(--color-text-primary)] hover:border-[var(--color-accent-predict)]/45 hover:bg-[var(--color-bg-surface)]'
+                              }`}
+                            >
+                              <span className="font-[var(--font-score)] text-2xl font-bold leading-none tabular-nums sm:text-3xl">
+                                {meta.label}
+                              </span>
+                              <span className="mt-1 text-[11px] font-medium text-[var(--color-text-secondary)]">
+                                {meta.hint}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <p className="text-xs text-[var(--color-text-secondary)]">
+                          {activeSelection
+                            ? `Selected: ${activeSelection} runs for Over ${data.eligible.over}`
+                            : 'Select a run bucket to enable submission.'}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => void handleSubmit()}
+                          disabled={!activeSelection || submitting || !isOnline}
+                          className="kb-focus inline-flex min-h-11 items-center justify-center rounded-[var(--radius-control)] bg-[var(--color-accent-predict)] px-5 py-2.5 text-sm font-bold text-[var(--color-text-on-accent)] transition hover:bg-[#EAB308] disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {submitting
+                            ? 'Submitting…'
+                            : activeSelection
+                              ? `Lock in ${activeSelection} runs`
+                              : 'Submit Prediction'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-semibold text-[var(--color-text-primary)]">
+                      No prediction window open right now
+                    </p>
+                    <p className="mt-0.5 text-xs text-[var(--color-text-secondary)]">
+                      {data?.currentOverLocked
+                        ? `Over ${data.currentOver ?? ''} is currently locked in progress.`
+                        : 'Next opportunity opens automatically when the next cycle starts.'}
+                    </p>
+                  </div>
+                  <StatusIndicator kind="locked" label="Locked" announce={false} />
                 </div>
               )}
+
+              {message && (
+                <p
+                  role={message.kind === 'error' ? 'alert' : 'status'}
+                  aria-live="polite"
+                  className={`mt-3 rounded-[var(--radius-control)] border px-3 py-2 text-xs font-medium ${
+                    message.kind === 'ok'
+                      ? 'border-[var(--color-accent-primary)]/35 bg-[var(--color-accent-primary)]/10 text-[var(--color-accent-primary-text)]'
+                      : message.kind === 'warn'
+                        ? 'border-[var(--color-status-warning)]/35 bg-[var(--color-status-warning)]/10 text-[var(--color-status-warning-text)]'
+                        : 'border-[#D32F2F]/40 bg-[#FDECEC] text-[#B71C1C]'
+                  }`}
+                >
+                  {message.text}
+                </p>
+              )}
+            </div>
+
+            {/* Verified competition scoring rules */}
+            <div className="kb-card-muted grid grid-cols-2 gap-3 p-4 text-xs sm:grid-cols-4">
+              <div>
+                <Badge tone="emerald">Exact match</Badge>
+                <p className="mt-1.5 font-[var(--font-score)] text-xl font-bold text-[var(--color-text-primary)]">
+                  10 pts
+                </p>
+              </div>
+              <div>
+                <Badge tone="prediction">Adjacent bucket</Badge>
+                <p className="mt-1.5 font-[var(--font-score)] text-xl font-bold text-[var(--color-text-primary)]">
+                  3 pts
+                </p>
+              </div>
+              <div>
+                <Badge tone="red">Incorrect</Badge>
+                <p className="mt-1.5 font-[var(--font-score)] text-xl font-bold text-[var(--color-text-primary)]">
+                  0 pts
+                </p>
+              </div>
+              <div>
+                <Badge tone="slate">Voided over</Badge>
+                <p className="mt-1.5 font-[var(--font-score)] text-xl font-bold text-[var(--color-text-primary)]">
+                  0 pts
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Prediction history with scoped filters */}
+      {isAuthenticated && data && (
+        <div className="kb-card p-5 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-border-subtle)] pb-3">
+            <div>
+              <h3 className="kb-heading-section">Prediction History</h3>
+              <p className="text-xs text-[var(--color-text-secondary)]">
+                Showing {filteredHistory.length} of {data.predictions.length} loaded recent predictions
+              </p>
+            </div>
+          </div>
+
+          {data.predictions.length === 0 ? (
+            <div className="mt-4">
+              <EmptyState
+                title="No predictions yet"
+                description="Submit a pick for an upcoming over to build your prediction history."
+              />
             </div>
           ) : (
-            <p className="kb-card-muted p-3 text-sm text-slate-400">
-              No upcoming over is currently open in this cycle. Next cycle opens automatically.
-            </p>
-          )}
-
-          {message && (
-            <p
-              role="status"
-              aria-live="polite"
-              className={
-                message.kind === 'ok' ? 'text-xs text-emerald-300' : 'text-xs text-red-300'
-              }
-            >
-              {message.text}
-            </p>
-          )}
-
-          {data && data.predictions.length > 0 && (
-            <div>
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                Your Recent Predictions
-              </h3>
-              <ul className="mt-2 divide-y divide-pitch-800/80 text-xs">
-                {data.predictions.slice(0, 8).map((p) => (
-                  <li key={p.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
-                    <span className="text-slate-300 tabular-nums">
-                      C#{p.cycleNumber} · Inn {p.innings} · Over {p.over} — picked{' '}
-                      <strong className="text-white">{p.bucket}</strong>
-                      {p.actualBucket ? ` (actual ${p.actualBucket}, ${p.actualRuns ?? 0}r)` : ''}
-                    </span>
-                    <span
+            <>
+              <div
+                role="group"
+                aria-label="Filter loaded prediction history"
+                className="mt-3 flex flex-wrap gap-1.5"
+              >
+                {HISTORY_FILTERS.map((opt) => {
+                  const active = historyFilter === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setHistoryFilter(opt.id)}
                       className={
-                        p.status === 'SETTLED' && (p.pointsAwarded ?? 0) > 0
-                          ? 'font-semibold text-emerald-300'
-                          : 'text-slate-400'
+                        active
+                          ? 'kb-focus min-h-9 rounded-[var(--radius-control)] border border-[var(--color-accent-predict)]/60 bg-[var(--color-accent-predict)]/14 px-2.5 py-1 text-xs font-semibold text-[var(--color-accent-predict-text)]'
+                          : 'kb-focus min-h-9 rounded-[var(--radius-control)] border border-[var(--color-border-default)] bg-[var(--color-bg-base)] px-2.5 py-1 text-xs font-medium text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]'
                       }
                     >
-                      {formatPointsLabel(p.status, p.pointsAwarded)}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </div>
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {filteredHistory.length === 0 ? (
+                <p className="mt-4 text-xs text-[var(--color-text-secondary)]">
+                  No loaded predictions match the &ldquo;{historyFilter}&rdquo; filter.
+                </p>
+              ) : (
+                <div className="mt-3">
+                  <DataTableContainer>
+                    <table className="w-full min-w-[520px] text-left text-xs">
+                      <caption className="sr-only">Recent prediction history</caption>
+                      <thead>
+                        <tr className="border-b border-[var(--color-border-subtle)] text-[11px] uppercase tracking-wider text-[var(--color-text-secondary)]">
+                          <th scope="col" className="pb-2 pr-3">Window</th>
+                          <th scope="col" className="pb-2 pr-3">Pick</th>
+                          <th scope="col" className="pb-2 pr-3">Actual</th>
+                          <th scope="col" className="pb-2 text-right">Status &amp; Points</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--color-border-subtle)]/70 tabular-nums">
+                        {filteredHistory.map((p) => {
+                          const kind = classifyPredictionOutcome(p);
+                          return (
+                            <tr key={p.id}>
+                              <td className="py-2.5 pr-3 font-medium text-[var(--color-text-primary)]">
+                                C#{p.cycleNumber} · Inn {p.innings} · Ov {p.over}
+                              </td>
+                              <td className="py-2.5 pr-3 font-semibold text-[var(--color-accent-predict-text)]">
+                                {p.bucket}
+                              </td>
+                              <td className="py-2.5 pr-3 text-[var(--color-text-secondary)]">
+                                {p.actualBucket
+                                  ? `${p.actualBucket} (${p.actualRuns ?? 0}r)`
+                                  : '—'}
+                              </td>
+                              <td className="py-2.5 text-right">
+                                <Badge tone={OUTCOME_TONE[kind]}>
+                                  {getPredictionOutcomeLabel(kind, p.pointsAwarded)}
+                                </Badge>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </DataTableContainer>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}

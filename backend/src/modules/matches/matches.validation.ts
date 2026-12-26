@@ -38,10 +38,30 @@ export function validateSinceQuery(raw: unknown): bigint {
 }
 
 /**
- * Validates the optional POST /api/matches/:id/simulate body.
- * Empty body or `{ "action": "step" }` triggers one authoritative transactional delivery.
+ * Validates the optional `cycle` query parameter as a positive integer cycle number.
  */
-export function validateSimulateBody(body: unknown): { action: 'step' } {
+export function validateCycleQuery(raw: unknown): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    throw new AppError(400, 'Query parameter "cycle" must be a positive integer', 'VALIDATION_ERROR');
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new AppError(400, 'Query parameter "cycle" must be a positive integer', 'VALIDATION_ERROR');
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 1_000_000) {
+    throw new AppError(400, 'Query parameter "cycle" must be between 1 and 1000000', 'VALIDATION_ERROR');
+  }
+  return parsed;
+}
+
+/**
+ * Validates the optional POST /api/matches/:id/simulate body.
+ * - Empty body or `{ "action": "step" }` triggers one authoritative transactional delivery.
+ * - `{ "action": "restart" }` explicitly starts a new cycle for a completed match.
+ */
+export function validateSimulateBody(body: unknown): { action: 'step' | 'restart' } {
   if (body === undefined || body === null) {
     return { action: 'step' };
   }
@@ -50,12 +70,12 @@ export function validateSimulateBody(body: unknown): { action: 'step' } {
   }
   assertAllowedKeys(body, SIMULATE_ALLOWED_KEYS);
   const action = body.action ?? 'step';
-  if (action !== 'step') {
+  if (action !== 'step' && action !== 'restart') {
     throw new AppError(
       400,
-      'Unsupported simulate action (expected "step")',
+      'Unsupported simulate action (expected "step" or "restart")',
       'VALIDATION_ERROR',
     );
   }
-  return { action: 'step' };
+  return { action };
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import {
   AskApiError,
   askMatchRequest,
@@ -17,7 +17,8 @@ import {
   type SpeechRecognitionLanguage,
 } from '../lib/speech';
 import type { ConnectionStatus } from '../types/realtime';
-import { MicIcon, StopSquareIcon, VolumeUpIcon } from './Icons';
+import { MicIcon, SparklesIcon, StopSquareIcon, VolumeUpIcon } from './Icons';
+import { Badge, StatusIndicator } from './ui';
 
 export interface AskMatchPanelProps {
   matchId: string;
@@ -29,6 +30,8 @@ export interface AskMatchPanelProps {
   isFromCache?: boolean;
   /** True when match snapshot metadata is loaded. */
   hasMatchData?: boolean;
+  /** Active innings number (1 or 2) used solely to hide RRR suggestion during innings 1. */
+  currentInningsNumber?: number | null;
 }
 
 interface AskHistoryItem {
@@ -37,14 +40,14 @@ interface AskHistoryItem {
   response: AskMatchResponse;
 }
 
-const SUGGESTED_QUESTIONS = [
+const BASE_SUGGESTED_QUESTIONS = [
   'What is the current score?',
   'Who is the top scorer?',
   'Who is the top wicket taker?',
   'What happened in the last over?',
-  'What is the required run rate?',
 ] as const;
 
+const CHASE_SUGGESTED_QUESTION = 'What is the required run rate?' as const;
 const MAX_HISTORY_ITEMS = 10;
 
 function isNavigatorOnlineNow(): boolean {
@@ -56,15 +59,24 @@ function isDocumentVisibleNow(): boolean {
 }
 
 /**
- * Public grounded "Ask the Match" panel with optional browser-native voice input & playback:
+ * Pure helper returning verified Ask prompt chips adapted to the current innings.
+ * Hides "required run rate" during first innings when no target exists.
+ */
+export function getSuggestedAskQuestions(currentInningsNumber: number | null | undefined): string[] {
+  if (currentInningsNumber === 1) {
+    return [...BASE_SUGGESTED_QUESTIONS];
+  }
+  return [...BASE_SUGGESTED_QUESTIONS, CHASE_SUGGESTED_QUESTION];
+}
+
+/**
+ * Public grounded "Ask the Match" AI analyst panel with native voice input & playback:
  * - Posts confirmed questions exclusively to POST /api/matches/:id/ask (zero fake stats).
- * - Voice input uses native SpeechRecognition / webkitSpeechRecognition only after explicit click.
+ * - Voice input uses native SpeechRecognition / webkitSpeechRecognition only on explicit click.
  * - Final transcripts populate the editable question input and NEVER auto-submit.
  * - Audio is never recorded, uploaded, or stored on Krikbuzz servers.
- * - Answer playback uses native SpeechSynthesis only on explicit button click (reads strictly
- *   the returned `answer` text — zero extra API calls, zero auto-play, single active utterance).
- * - Distinguishes browser offline, backend unavailable, and WS-only disconnects accurately.
- * - Preserves editable question text across disconnects without auto-submitting or auto-restarting mic.
+ * - Playback uses native SpeechSynthesis strictly on explicit click (single active utterance).
+ * - Cancels voice & TTS immediately when switching tabs, hiding document, going offline, or logging out.
  */
 export function AskMatchPanel({
   matchId,
@@ -72,6 +84,7 @@ export function AskMatchPanel({
   streamStatus,
   isFromCache = false,
   hasMatchData = true,
+  currentInningsNumber = null,
 }: AskMatchPanelProps) {
   const isOnline = useOnlineStatus();
   const { user } = useAuth();
@@ -84,11 +97,17 @@ export function AskMatchPanel({
     hasMatchData,
   });
 
+  const suggestedQuestions = useMemo(
+    () => getSuggestedAskQuestions(currentInningsNumber),
+    [currentInningsNumber],
+  );
+
   const [question, setQuestion] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [retryAfterSec, setRetryAfterSec] = useState(0);
   const [history, setHistory] = useState<AskHistoryItem[]>([]);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [speechLang, setSpeechLang] = useState<SpeechRecognitionLanguage>(DEFAULT_SPEECH_LANG);
 
   const genRef = useRef(0);
@@ -98,6 +117,7 @@ export function AskMatchPanel({
   const canUseVoiceRef = useRef(availability.canUseVoice);
   const canSubmitAskRef = useRef(availability.canSubmitAsk);
   const prevAuthRef = useRef<string | null>(authIdentity);
+  const copyTimerRef = useRef<number | null>(null);
 
   activeMatchRef.current = matchId;
   activeRef.current = active;
@@ -139,6 +159,12 @@ export function AskMatchPanel({
   cancelVoiceRef.current = speech.cancel;
   stopTtsRef.current = tts.stop;
 
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
   // Reset Ask state and cancel any active voice/playback when changing matches.
   useEffect(() => {
     genRef.current += 1;
@@ -149,6 +175,7 @@ export function AskMatchPanel({
     setError(null);
     setRetryAfterSec(0);
     setHistory([]);
+    setCopiedId(null);
     return () => {
       genRef.current += 1;
       abortRef.current?.abort();
@@ -191,8 +218,7 @@ export function AskMatchPanel({
     if (!canSubmitNow() || loading || retryAfterSec > 0) {
       if (!canSubmitAskRef.current || !isNavigatorOnlineNow()) {
         setError(
-          availability.message ??
-            'You are offline. Reconnect before submitting your question.',
+          availability.message ?? 'You are offline. Reconnect before submitting your question.',
         );
       }
       return;
@@ -202,7 +228,6 @@ export function AskMatchPanel({
       return;
     }
 
-    // Cancel any open microphone session before sending the confirmed request.
     if (isListeningOrActive) {
       speech.cancel();
     }
@@ -223,13 +248,17 @@ export function AskMatchPanel({
       setQuestion('');
       speech.reset();
       setHistory((prev) =>
-        [
-          { id: `${Date.now()}-${myGen}`, question: trimmed, response },
-          ...prev,
-        ].slice(0, MAX_HISTORY_ITEMS),
+        [{ id: `${Date.now()}-${myGen}`, question: trimmed, response }, ...prev].slice(
+          0,
+          MAX_HISTORY_ITEMS,
+        ),
       );
     } catch (err) {
-      if (controller.signal.aborted || genRef.current !== myGen || activeMatchRef.current !== myMatchId) {
+      if (
+        controller.signal.aborted ||
+        genRef.current !== myGen ||
+        activeMatchRef.current !== myMatchId
+      ) {
         return;
       }
       if (err instanceof AskApiError) {
@@ -262,8 +291,7 @@ export function AskMatchPanel({
     event.preventDefault();
     if (!canSubmitNow()) {
       setError(
-        availability.message ??
-          'You are offline. Reconnect before submitting your question.',
+        availability.message ?? 'You are offline. Reconnect before submitting your question.',
       );
       return;
     }
@@ -274,8 +302,7 @@ export function AskMatchPanel({
     if (event.key === 'Enter' && !canSubmitNow()) {
       event.preventDefault();
       setError(
-        availability.message ??
-          'You are offline. Reconnect before submitting your question.',
+        availability.message ?? 'You are offline. Reconnect before submitting your question.',
       );
     }
   };
@@ -294,14 +321,10 @@ export function AskMatchPanel({
       !speech.supported
     ) {
       if (!canUseVoiceRef.current || !isNavigatorOnlineNow()) {
-        setError(
-          availability.message ??
-            'Voice input is disabled while offline.',
-        );
+        setError(availability.message ?? 'Voice input is disabled while offline.');
       }
       return;
     }
-    // Prevent spoken AI answer from being picked up by the microphone.
     tts.stop();
     setError(null);
     speech.start();
@@ -313,11 +336,22 @@ export function AskMatchPanel({
       tts.stop();
       return;
     }
-    // Prevent microphone from capturing synthesized answer playback.
     if (isListeningOrActive) {
       speech.cancel();
     }
     tts.speak(item.id, item.response.answer, speechLang);
+  };
+
+  const handleCopyAnswer = async (item: AskHistoryItem) => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+    try {
+      await navigator.clipboard.writeText(item.response.answer);
+      setCopiedId(item.id);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 2_000);
+    } catch {
+      // Ignore clipboard permission failures gracefully.
+    }
   };
 
   const questionLength = Array.from(question.trim()).length;
@@ -326,44 +360,75 @@ export function AskMatchPanel({
   const voiceUnavailable = !availability.canUseVoice;
 
   return (
-    <section
-      aria-labelledby="ask-heading"
-      className="kb-card p-5 sm:p-6"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-pitch-800/90 pb-3">
-        <div>
-          <h2 id="ask-heading" className="text-sm font-semibold tracking-wide text-slate-100">
-            Ask the Match
-          </h2>
-          <p className="mt-0.5 text-xs text-slate-400">
-            Type or speak a question — answers are grounded strictly in verified match statistics
-          </p>
+    <section aria-labelledby="ask-heading" className="kb-card-ai p-5 sm:p-6">
+      {/* Krikbuzz AI analyst identity header */}
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--color-accent-ai)]/25 pb-4">
+        <div className="flex items-start gap-3">
+          <span
+            aria-hidden="true"
+            className="mt-0.5 inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--radius-control)] border border-[var(--color-accent-ai)]/40 bg-[var(--color-accent-ai)]/16 text-[var(--color-accent-ai)]"
+          >
+            <SparklesIcon className="h-5 w-5" />
+          </span>
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 id="ask-heading" className="kb-heading-page text-lg sm:text-xl">
+                Ask the Match
+              </h2>
+              <Badge tone="ai">Krikbuzz AI</Badge>
+            </div>
+            <p className="mt-0.5 text-xs text-[var(--color-text-secondary)]">
+              Answers are grounded in available persisted match statistics — unsupported questions are declined.
+            </p>
+          </div>
         </div>
 
-        {speech.supported && (
-          <div className="flex items-center gap-2">
-            <label htmlFor="ask-speech-lang" className="text-[11px] font-medium text-slate-400">
-              Voice locale
-            </label>
-            <select
-              id="ask-speech-lang"
-              value={speechLang}
-              disabled={voiceUnavailable || isListeningOrActive}
-              onChange={(e) => {
-                const next = e.target.value as SpeechRecognitionLanguage;
-                setSpeechLang(next);
-                speech.setLanguage(next);
-              }}
-              className="kb-focus rounded-lg border border-pitch-700 bg-pitch-950 px-2.5 py-1.5 text-xs text-slate-200 disabled:opacity-50"
-            >
-              {SUPPORTED_SPEECH_LANGUAGES.map((lang) => (
-                <option key={lang.code} value={lang.code}>
-                  {lang.label}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {speech.supported && (
+            <div className="flex items-center gap-2">
+              <label
+                htmlFor="ask-speech-lang"
+                className="text-[11px] font-medium text-[var(--color-text-secondary)]"
+              >
+                Voice
+              </label>
+              <select
+                id="ask-speech-lang"
+                value={speechLang}
+                disabled={voiceUnavailable || isListeningOrActive}
+                onChange={(e) => {
+                  const next = e.target.value as SpeechRecognitionLanguage;
+                  setSpeechLang(next);
+                  speech.setLanguage(next);
+                }}
+                className="kb-focus min-h-9 rounded-[var(--radius-control)] border border-[var(--color-border-default)] bg-[var(--color-bg-base)] px-2.5 py-1 text-xs text-[var(--color-text-primary)] disabled:opacity-50"
+              >
+                {SUPPORTED_SPEECH_LANGUAGES.map((lang) => (
+                  <option key={lang.code} value={lang.code}>
+                    {lang.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+          <StatusIndicator
+            kind={
+              availability.reason === 'browser-offline'
+                ? 'offline'
+                : availability.reason === 'backend-unavailable'
+                  ? 'error'
+                  : 'ai'
+            }
+            label={
+              availability.reason === 'browser-offline'
+                ? 'Offline'
+                : availability.reason === 'backend-unavailable'
+                  ? 'Unavailable'
+                  : 'Ready'
+            }
+            announce={false}
+          />
+        </div>
       </div>
 
       {availability.message && (
@@ -372,8 +437,8 @@ export function AskMatchPanel({
           aria-live="polite"
           className={
             availability.reason === 'ws-disconnected-http-ok'
-              ? 'mt-3 rounded-lg border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-xs text-sky-200'
-              : 'mt-3 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200'
+              ? 'mt-3 rounded-[var(--radius-control)] border border-[var(--color-status-info)]/35 bg-[var(--color-status-info)]/10 px-3 py-2 text-xs text-[#7DD3FC]'
+              : 'mt-3 rounded-[var(--radius-control)] border border-[var(--color-status-warning)]/35 bg-[var(--color-status-warning)]/10 px-3 py-2 text-xs text-[var(--color-status-warning-text)]'
           }
         >
           {availability.message}
@@ -381,27 +446,35 @@ export function AskMatchPanel({
       )}
 
       {!speech.supported && !controlsUnavailable && (
-        <p className="mt-3 rounded-lg border border-pitch-700 bg-pitch-950/70 px-3 py-2 text-xs text-slate-300">
+        <p className="mt-3 rounded-[var(--radius-control)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-base)]/75 px-3 py-2 text-xs text-[var(--color-text-secondary)]">
           Voice input is not supported in this browser (try recent Chrome, Edge, or Safari over
-          HTTPS). You can still type questions normally.
+          HTTPS). Typed questions work normally.
         </p>
       )}
 
-      <div className="mt-3 flex flex-wrap gap-1.5" aria-label="Suggested questions">
-        {SUGGESTED_QUESTIONS.map((q) => (
-          <button
-            key={q}
-            type="button"
-            disabled={controlsUnavailable || loading || retryAfterSec > 0}
-            onClick={() => void submitQuestion(q)}
-            className="kb-focus rounded-full border border-slate-700 bg-slate-950/60 px-2.5 py-1 text-xs text-slate-300 hover:border-emerald-500/50 hover:text-emerald-200 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {q}
-          </button>
-        ))}
+      {/* Suggested questions (explicit user click only) */}
+      <div className="mt-4 space-y-1.5">
+        <p className="kb-label">Suggested Questions</p>
+        <div className="flex flex-wrap gap-2" aria-label="Suggested questions">
+          {suggestedQuestions.map((q) => (
+            <button
+              key={q}
+              type="button"
+              disabled={controlsUnavailable || loading || retryAfterSec > 0}
+              onClick={() => void submitQuestion(q)}
+              className="kb-focus min-h-9 rounded-full border border-[var(--color-accent-ai)]/35 bg-[var(--color-bg-base)]/80 px-3 py-1.5 text-xs font-medium text-[var(--color-text-primary)] hover:border-[var(--color-accent-ai)]/70 hover:bg-[var(--color-accent-ai)]/12 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {q}
+            </button>
+          ))}
+        </div>
       </div>
 
-      <form onSubmit={handleFormSubmit} className="mt-3 flex flex-wrap items-center gap-2 sm:flex-nowrap">
+      {/* Question composer */}
+      <form
+        onSubmit={handleFormSubmit}
+        className="mt-4 flex flex-wrap items-center gap-2 sm:flex-nowrap"
+      >
         <label htmlFor="ask-match-input" className="sr-only">
           Ask a question about this match
         </label>
@@ -422,10 +495,10 @@ export function AskMatchPanel({
                 ? 'Backend unavailable — reconnect to submit'
                 : isListeningOrActive
                   ? 'Listening… your transcript will appear here'
-                  : 'Ask about score, top scorer, run rate…'
+                  : 'Ask about score, top scorer, wickets, last over…'
           }
           aria-describedby={questionTooLong ? 'ask-length-warning' : undefined}
-          className="kb-focus min-h-10 min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 disabled:opacity-60"
+          className="kb-focus min-h-11 min-w-0 flex-1 rounded-[var(--radius-control)] border border-[var(--color-border-default)] bg-[var(--color-bg-base)] px-3.5 py-2 text-sm text-[var(--color-text-primary)] placeholder:text-[var(--color-text-secondary)]/70 focus:border-[var(--color-accent-ai)] disabled:opacity-60"
         />
 
         <div className="flex shrink-0 items-center gap-2">
@@ -445,18 +518,18 @@ export function AskMatchPanel({
               }
               className={
                 isListeningOrActive
-                  ? 'kb-focus inline-flex h-10 min-w-10 items-center justify-center gap-1.5 rounded-lg border border-red-400/70 bg-red-500/20 px-3 text-xs font-semibold text-red-100 hover:bg-red-500/30 disabled:cursor-not-allowed disabled:opacity-50'
-                  : 'kb-focus inline-flex h-10 min-w-10 items-center justify-center gap-1.5 rounded-lg border border-pitch-700 bg-pitch-850 px-3 text-xs font-semibold text-slate-100 hover:border-emerald-500/50 hover:text-emerald-200 disabled:cursor-not-allowed disabled:opacity-50'
+                  ? 'kb-focus inline-flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-[var(--radius-control)] border border-[#D32F2F]/50 bg-[#FDECEC] px-3 text-xs font-semibold text-[#B71C1C] hover:bg-[#FEE2E2] disabled:cursor-not-allowed disabled:opacity-50'
+                  : 'kb-focus inline-flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-[var(--radius-control)] border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-3 text-xs font-semibold text-[var(--color-text-primary)] hover:border-[var(--color-accent-ai)]/55 disabled:cursor-not-allowed disabled:opacity-50'
               }
             >
               {isListeningOrActive ? (
                 <>
-                  <StopSquareIcon className="h-3.5 w-3.5 text-red-300" />
+                  <StopSquareIcon className="h-3.5 w-3.5 text-[#D32F2F]" />
                   <span className="hidden sm:inline">Stop</span>
                 </>
               ) : (
                 <>
-                  <MicIcon className="h-4 w-4 text-emerald-400" />
+                  <MicIcon className="h-4 w-4 text-[var(--color-accent-ai)]" />
                   <span className="hidden sm:inline">Voice</span>
                 </>
               )}
@@ -472,14 +545,14 @@ export function AskMatchPanel({
               questionLength < MIN_ASK_QUESTION_LENGTH ||
               questionTooLong
             }
-            className="kb-focus h-10 shrink-0 rounded-lg bg-emerald-500 px-4 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
+            className="kb-focus inline-flex min-h-11 shrink-0 items-center justify-center rounded-[var(--radius-control)] bg-[#7C3AED] px-5 text-xs font-bold text-white hover:bg-[#6D28D9] disabled:cursor-not-allowed disabled:opacity-55"
           >
             {availability.reason === 'browser-offline'
               ? 'Offline'
               : availability.reason === 'backend-unavailable'
                 ? 'Unavailable'
                 : loading
-                  ? 'Asking…'
+                  ? 'Checking stats…'
                   : retryAfterSec > 0
                     ? `Wait ${retryAfterSec}s`
                     : 'Ask'}
@@ -488,12 +561,13 @@ export function AskMatchPanel({
       </form>
 
       {questionTooLong && (
-        <p id="ask-length-warning" className="mt-1.5 text-xs text-amber-300">
+        <p id="ask-length-warning" className="mt-1.5 text-xs text-[var(--color-status-warning-text)]">
           Question is {questionLength}/{MAX_ASK_QUESTION_LENGTH} characters. Shorten it before
           submitting.
         </p>
       )}
 
+      {/* Voice recognition live status card */}
       {speech.supported &&
         (speech.state === 'requesting-permission' ||
           speech.state === 'listening' ||
@@ -505,10 +579,10 @@ export function AskMatchPanel({
             aria-live="polite"
             className={
               speech.state === 'error'
-                ? 'mt-3 rounded-lg border border-red-500/35 bg-red-950/30 p-3 text-xs text-red-100'
+                ? 'mt-3 rounded-[var(--radius-control)] border border-[#D32F2F]/40 bg-[#FDECEC] p-3 text-xs text-[#B71C1C]'
                 : speech.state === 'listening'
-                  ? 'mt-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-100'
-                  : 'mt-3 rounded-lg border border-pitch-700 bg-pitch-950/75 p-3 text-xs text-slate-200'
+                  ? 'mt-3 rounded-[var(--radius-control)] border border-[#7C3AED]/40 bg-[#F3EFFE] p-3 text-xs text-[#5B21B6]'
+                  : 'mt-3 rounded-[var(--radius-control)] border border-[var(--color-border-default)] bg-[#F5F5F5] p-3 text-xs text-[var(--color-text-primary)]'
             }
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -516,7 +590,7 @@ export function AskMatchPanel({
                 {speech.state === 'listening' && (
                   <span
                     aria-hidden="true"
-                    className="h-2.5 w-2.5 shrink-0 rounded-full bg-red-500 animate-pulse"
+                    className="h-2.5 w-2.5 shrink-0 rounded-full bg-[var(--color-accent-live)] animate-pulse"
                   />
                 )}
                 <span>
@@ -538,14 +612,14 @@ export function AskMatchPanel({
                     <button
                       type="button"
                       onClick={() => speech.stop()}
-                      className="kb-focus rounded border border-emerald-400/50 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-500/25"
+                      className="kb-focus min-h-8 rounded border border-[#7C3AED]/40 bg-[#F3EFFE] px-2.5 py-1 text-[11px] font-semibold text-[#5B21B6]"
                     >
                       Stop Listening
                     </button>
                     <button
                       type="button"
                       onClick={() => speech.cancel()}
-                      className="kb-focus rounded border border-pitch-700 bg-pitch-850 px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-pitch-800"
+                      className="kb-focus min-h-8 rounded border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-2.5 py-1 text-[11px] font-semibold text-[var(--color-text-primary)]"
                     >
                       Cancel
                     </button>
@@ -555,7 +629,7 @@ export function AskMatchPanel({
                   <button
                     type="button"
                     onClick={() => speech.reset()}
-                    className="kb-focus rounded border border-pitch-700 bg-pitch-850 px-2 py-0.5 text-[11px] text-slate-300 hover:text-white"
+                    className="kb-focus min-h-8 rounded border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-2 py-0.5 text-[11px] text-[var(--color-text-primary)]"
                   >
                     Dismiss
                   </button>
@@ -564,8 +638,8 @@ export function AskMatchPanel({
             </div>
 
             {speech.interimTranscript && (
-              <p className="mt-2 rounded border border-emerald-500/25 bg-slate-950/60 px-2.5 py-1.5 text-sm text-slate-100">
-                <span className="mr-1.5 text-[11px] uppercase tracking-wider text-emerald-300">
+              <p className="mt-2 rounded border border-[var(--color-accent-ai)]/30 bg-[var(--color-bg-base)] px-2.5 py-1.5 text-sm text-[var(--color-text-primary)]">
+                <span className="mr-1.5 text-[11px] uppercase tracking-wider text-[var(--color-accent-ai-text)]">
                   Hearing:
                 </span>
                 {speech.interimTranscript}
@@ -573,79 +647,112 @@ export function AskMatchPanel({
             )}
 
             {speech.state === 'completed' && speech.finalTranscript && (
-              <p className="mt-1.5 text-[11px] text-slate-300">
-                Captured: <span className="text-white">{speech.finalTranscript}</span>
+              <p className="mt-1.5 text-[11px] text-[var(--color-text-secondary)]">
+                Captured: <span className="text-[var(--color-text-primary)]">{speech.finalTranscript}</span>
               </p>
             )}
           </div>
         )}
 
       {speech.supported && (
-        <p className="mt-2 text-[11px] text-slate-500">
-          Voice recognition runs via your browser&apos;s built-in speech service (English locales).
-          Microphone audio is never sent to or stored by Krikbuzz servers. Only your confirmed text
-          question is submitted.
+        <p className="mt-2 text-[11px] text-[var(--color-text-secondary)]">
+          Voice recognition runs in your browser (English locales). Audio is never uploaded or stored
+          by Krikbuzz servers — only your confirmed text question is submitted.
         </p>
       )}
 
       <div role="status" aria-live="polite" className="mt-2 min-h-4">
-        {error && <p className="text-xs text-amber-200">{error}</p>}
-        {!error && tts.error && <p className="text-xs text-amber-200">{tts.error}</p>}
+        {error && <p className="text-xs text-[var(--color-status-warning-text)]">{error}</p>}
+        {!error && tts.error && (
+          <p className="text-xs text-[var(--color-status-warning-text)]">{tts.error}</p>
+        )}
       </div>
 
-      {history.length > 0 && (
-        <ul className="mt-3 space-y-2.5" aria-label="Recent answers">
+      {/* Q&A response cards (plain text only, zero dangerouslySetInnerHTML) */}
+      {history.length === 0 ? (
+        <div className="kb-card-muted mt-3 px-4 py-6 text-center">
+          <p className="text-sm font-semibold text-[var(--color-text-primary)]">
+            Ask a question to inspect live match numbers
+          </p>
+          <p className="mt-1 text-xs text-[var(--color-text-secondary)]">
+            Select a suggested prompt above or type your own question about this match.
+          </p>
+        </div>
+      ) : (
+        <ul className="mt-3 space-y-3" aria-label="Recent answers">
           {history.map((item) => {
             const isSpeakingThis = tts.speakingId === item.id;
+            const isCopied = copiedId === item.id;
             return (
-              <li
-                key={item.id}
-                className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-sm"
-              >
-                <p className="text-xs font-medium text-slate-400">Q: {item.question}</p>
-                <p
-                  className={
-                    item.response.grounded
-                      ? 'mt-1 text-slate-100'
-                      : 'mt-1 text-amber-200'
-                  }
-                >
-                  {item.response.answer}
-                </p>
+              <li key={item.id} className="space-y-2">
+                <div className="rounded-[var(--radius-control)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)]/55 px-3.5 py-2.5">
+                  <p className="kb-label mb-1">Your Question</p>
+                  <p className="break-words text-sm text-[var(--color-text-primary)]">
+                    {item.question}
+                  </p>
+                </div>
 
-                <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-[11px] text-slate-500">
-                    {item.response.grounded ? 'Verified snapshot' : 'Unsupported / refused'} · Cycle
-                    #{item.response.snapshot.cycleNumber} · Seq #{item.response.snapshot.lastSeq}
+                <div
+                  className={`kb-anim-ai-enter rounded-[var(--radius-control)] border px-3.5 py-3 ${
+                    item.response.grounded
+                      ? 'border-[#7C3AED]/30 bg-white'
+                      : 'border-[#D97706]/40 bg-[#FEF3C7]/45'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Badge tone={item.response.grounded ? 'ai' : 'amber'}>
+                      {item.response.grounded ? 'Grounded Answer' : 'Unsupported / Refused'}
+                    </Badge>
+                    <span className="font-mono text-[11px] text-[var(--color-text-secondary)] tabular-nums">
+                      Cycle #{item.response.snapshot.cycleNumber}
+                      {item.response.snapshot.innings !== null
+                        ? ` · Inn ${item.response.snapshot.innings}`
+                        : ''}{' '}
+                      · Seq #{item.response.snapshot.lastSeq}
+                    </span>
+                  </div>
+
+                  <p className="mt-2 break-words text-sm leading-relaxed text-[var(--color-text-primary)]">
+                    {item.response.answer}
                   </p>
 
-                  {tts.supported && (
+                  <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-[var(--color-border-subtle)] pt-2.5">
                     <button
                       type="button"
-                      onClick={() => handleListenToggle(item)}
-                      aria-pressed={isSpeakingThis}
-                      aria-label={
-                        isSpeakingThis ? 'Stop speaking answer' : 'Listen to answer aloud'
-                      }
-                      className={
-                        isSpeakingThis
-                          ? 'kb-focus inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/60 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30'
-                          : 'kb-focus inline-flex items-center gap-1.5 rounded-lg border border-pitch-700 bg-pitch-900 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-emerald-500/40 hover:text-emerald-200'
-                      }
+                      onClick={() => void handleCopyAnswer(item)}
+                      className="kb-focus inline-flex min-h-8 items-center rounded-md border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-text-primary)] hover:border-[var(--color-accent-ai)]/50"
                     >
-                      {isSpeakingThis ? (
-                        <>
-                          <StopSquareIcon className="h-3 w-3 text-emerald-300" />
-                          <span>Stop Speaking</span>
-                        </>
-                      ) : (
-                        <>
-                          <VolumeUpIcon className="h-3.5 w-3.5 text-emerald-400" />
-                          <span>Listen to Answer</span>
-                        </>
-                      )}
+                      {isCopied ? 'Copied' : 'Copy answer'}
                     </button>
-                  )}
+
+                    {tts.supported && (
+                      <button
+                        type="button"
+                        onClick={() => handleListenToggle(item)}
+                        aria-pressed={isSpeakingThis}
+                        aria-label={
+                          isSpeakingThis ? 'Stop reading answer aloud' : 'Read answer aloud'
+                        }
+                        className={
+                          isSpeakingThis
+                            ? 'kb-focus inline-flex min-h-8 items-center gap-1.5 rounded-md border border-[#7C3AED]/50 bg-[#F3EFFE] px-2.5 py-1 text-[11px] font-semibold text-[#5B21B6]'
+                            : 'kb-focus inline-flex min-h-8 items-center gap-1.5 rounded-md border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-text-primary)] hover:border-[var(--color-accent-ai)]/50'
+                        }
+                      >
+                        {isSpeakingThis ? (
+                          <>
+                            <StopSquareIcon className="h-3 w-3 text-[#6D28D9]" />
+                            <span>Stop reading</span>
+                          </>
+                        ) : (
+                          <>
+                            <VolumeUpIcon className="h-3.5 w-3.5 text-[var(--color-accent-ai)]" />
+                            <span>Read aloud</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
                 </div>
               </li>
             );

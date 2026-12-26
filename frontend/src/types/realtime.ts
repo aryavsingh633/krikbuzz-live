@@ -82,6 +82,10 @@ export interface ScorecardInnings {
     byes: number;
     legByes: number;
   };
+  /** Authoritative active striker/non-striker/bowler IDs from the persisted innings row. */
+  strikerId?: string | null;
+  nonStrikerId?: string | null;
+  currentBowlerId?: string | null;
   batting: ScorecardBatter[];
   bowling: ScorecardBowler[];
   fallOfWickets: ScorecardFallOfWicket[];
@@ -238,6 +242,30 @@ export type InningsSummaryEntryStatus =
   | 'FAILED'
   | 'UNAVAILABLE';
 
+export interface InningsSummaryMatchStats {
+  battingTeam: { code: string; name: string };
+  bowlingTeam: { code: string; name: string };
+  totalRuns: number;
+  wickets: number;
+  legalBalls: number;
+  maxOvers: number;
+  overs: string;
+  runRate: number | null;
+  extras: {
+    total: number;
+    wides: number;
+    noBalls: number;
+    byes: number;
+    legByes: number;
+  };
+  boundaries: {
+    fours: number;
+    sixes: number;
+  };
+  targetRuns: number | null;
+  marginText: string | null;
+}
+
 export interface InningsSummaryApiEntry {
   inningsNumber: 1 | 2;
   inningsId: string;
@@ -247,6 +275,7 @@ export interface InningsSummaryApiEntry {
   attempts: number;
   maxAttempts: number;
   summary: InningsSummaryDto | null;
+  matchStats?: InningsSummaryMatchStats | null;
 }
 
 export interface InningsSummaryApiResponse {
@@ -273,3 +302,175 @@ export type ServerStreamEvent =
   | ChatStreamEvent
   | CommentaryStreamEvent
   | InningsSummaryStreamEvent;
+
+export type T20PhaseKey = 'POWERPLAY' | 'MIDDLE' | 'DEATH';
+
+export interface AnalyticsTeamRef {
+  code: string;
+  name: string;
+}
+
+export interface AnalyticsWicketMarker {
+  seq: number;
+  wicketNumber: number;
+  batterName: string;
+  wicketType: string | null;
+  overNotation: string;
+}
+
+export interface AnalyticsRunsPoint {
+  legalBalls: number;
+  overs: string;
+  runs: number;
+  wickets: number;
+  runRate: number | null;
+  seq: number | null;
+  wicketMarkers: AnalyticsWicketMarker[];
+}
+
+export interface AnalyticsOverPoint {
+  overNumber: number;
+  totalRuns: number;
+  batterRuns: number;
+  extras: number;
+  wickets: number;
+  legalBalls: number;
+  fours: number;
+  sixes: number;
+  status: 'COMPLETED' | 'PARTIAL';
+}
+
+export interface AnalyticsRunRatePoint {
+  overNumber: number;
+  overs: string;
+  legalBalls: number;
+  cumulativeRuns: number;
+  runRate: number | null;
+  requiredRunRate: number | null;
+}
+
+export interface AnalyticsPartnership {
+  order: number;
+  batterA: { playerId: string; name: string };
+  batterB: { playerId: string; name: string };
+  runs: number;
+  legalBalls: number;
+  status: 'ACTIVE' | 'COMPLETED';
+  startScore: number;
+  endScore: number;
+  wicketNumber: number | null;
+  dismissedBatterName: string | null;
+}
+
+export interface AnalyticsPhaseBreakdown {
+  phase: T20PhaseKey;
+  label: string;
+  overRange: string;
+  runs: number;
+  wickets: number;
+  legalBalls: number;
+  overs: string;
+  runRate: number | null;
+  status: 'COMPLETED' | 'IN_PROGRESS';
+}
+
+export interface AnalyticsBoundaryBreakdown {
+  fours: number;
+  sixes: number;
+  boundaryRuns: number;
+  nonBoundaryRuns: number;
+  extrasTotal: number;
+  totalRuns: number;
+}
+
+export interface AnalyticsWicketEvent {
+  wicketNumber: number;
+  seq: number;
+  overNumber: number;
+  overNotation: string;
+  batterId: string;
+  batterName: string;
+  bowlerId: string;
+  bowlerName: string;
+  wicketType: string | null;
+  dismissal: string;
+  bowlerCredited: boolean;
+  scoreRunsAfter: number;
+  scoreWicketsAfter: number;
+}
+
+export interface AnalyticsMomentumPoint {
+  overNumber: number;
+  windowStartOver: number;
+  windowEndOver: number;
+  windowRuns: number;
+  windowLegalBalls: number;
+  rollingRunRate: number | null;
+  wicketsInOver: number;
+}
+
+export interface AnalyticsInningsDto {
+  inningsNumber: number;
+  status: 'LIVE' | 'COMPLETED';
+  battingTeam: AnalyticsTeamRef;
+  bowlingTeam: AnalyticsTeamRef;
+  summary: {
+    runs: number;
+    wickets: number;
+    legalBalls: number;
+    remainingLegalBalls: number;
+    overs: string;
+    runRate: number | null;
+    target: number | null;
+    runsRequired: number | null;
+    requiredRunRate: number | null;
+    extras: {
+      total: number;
+      wides: number;
+      noBalls: number;
+      byes: number;
+      legByes: number;
+    };
+    fours: number;
+    sixes: number;
+  };
+  activeContext: {
+    strikerId: string | null;
+    nonStrikerId: string | null;
+    currentBowlerId: string | null;
+  };
+  didNotBat: Array<{ playerId: string; name: string; battingOrder: number }>;
+  bowlerExtras: Array<{ playerId: string; wides: number; noBalls: number }>;
+  runsProgression: AnalyticsRunsPoint[];
+  overs: AnalyticsOverPoint[];
+  runRateProgression: AnalyticsRunRatePoint[];
+  partnerships: AnalyticsPartnership[];
+  phases: AnalyticsPhaseBreakdown[];
+  boundaries: AnalyticsBoundaryBreakdown;
+  wickets: AnalyticsWicketEvent[];
+  momentum: AnalyticsMomentumPoint[];
+}
+
+export interface AnalyticsCycleOption {
+  cycleNumber: number;
+  status: 'LIVE' | 'COMPLETED';
+  resultSummary: string | null;
+}
+
+export interface MatchAnalyticsDto {
+  matchId: string;
+  title: string;
+  isSimulated: boolean;
+  maxOvers: number;
+  cycleNumber: number;
+  cycleStatus: 'LIVE' | 'COMPLETED';
+  isCurrentCycle: boolean;
+  resultSummary: string | null;
+  lastIncludedSeq: number;
+  snapshotAt: string;
+  teamA: AnalyticsTeamRef;
+  teamB: AnalyticsTeamRef;
+  availableCycles: AnalyticsCycleOption[];
+  momentumFormula: string;
+  innings: AnalyticsInningsDto[];
+}

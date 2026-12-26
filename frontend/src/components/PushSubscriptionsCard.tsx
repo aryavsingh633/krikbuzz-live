@@ -11,7 +11,6 @@ import { Card, EmptyState, ErrorBanner, LoadingBlock, SectionHeader, StatusPill 
 
 /**
  * Multi-device Web Push subscription management panel inside ProfilePage.
- * Never displays raw push endpoint tokens or subscription encryption keys.
  */
 export function PushSubscriptionsCard() {
   const { token } = useAuth();
@@ -67,7 +66,7 @@ export function PushSubscriptionsCard() {
             type="button"
             onClick={() => void load()}
             disabled={loading}
-            className="kb-focus inline-flex items-center gap-1.5 rounded-lg border border-pitch-700 bg-pitch-850 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-pitch-800 disabled:opacity-50"
+            className="kb-focus inline-flex items-center gap-1.5 rounded-[var(--radius-control)] border border-[#DDDDDD] bg-[#F5F5F5] px-2.5 py-1.5 text-xs font-semibold text-[#222222] hover:bg-[#E8E8E8] disabled:opacity-50"
           >
             <RefreshIcon className="h-3.5 w-3.5" />
             Refresh
@@ -75,7 +74,7 @@ export function PushSubscriptionsCard() {
         }
       />
 
-      <div className="mt-4">
+      <div className="mt-3">
         {error && (
           <div className="mb-3">
             <ErrorBanner message={error} onRetry={() => void load()} />
@@ -89,17 +88,20 @@ export function PushSubscriptionsCard() {
             description="Open the live match centre and click Enable wicket alerts on any supported browser."
           />
         ) : (
-          <ul className="space-y-3">
+          <ul className="space-y-2.5">
             {subs.map((sub) => {
-              const demoPref = sub.preferences.find((p) => p.matchId === 'demo')?.enabled ?? false;
+              const supportedMatches = [
+                { id: 'demo', label: 'IND vs AUS' },
+                { id: 'demo-2', label: 'ENG vs SA' },
+              ];
               return (
                 <li
                   key={sub.id}
-                  className="kb-card-muted flex flex-wrap items-center justify-between gap-3 p-3.5 text-xs"
+                  className="kb-card-muted flex flex-wrap items-center justify-between gap-3 p-3 text-xs"
                 >
-                  <div className="min-w-0 space-y-1">
+                  <div className="min-w-0 space-y-0.5">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="truncate font-semibold text-white">
+                      <span className="truncate font-bold text-[#222222]">
                         {sub.endpointOrigin}
                       </span>
                       <StatusPill
@@ -114,25 +116,32 @@ export function PushSubscriptionsCard() {
                         {sub.status}
                       </StatusPill>
                     </div>
-                    <p className="truncate text-slate-400">
+                    <p className="truncate text-[#666666]">
                       {sub.deviceLabel ?? 'Registered browser device'}
                       {sub.lastSuccessAt
                         ? ` · Last delivered ${new Date(sub.lastSuccessAt).toLocaleString()}`
                         : ' · No deliveries yet'}
                     </p>
                   </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => void handleToggle(sub, 'demo', !demoPref)}
-                      className="kb-focus rounded-lg border border-pitch-700 bg-pitch-850 px-2.5 py-1.5 font-medium text-slate-200 hover:bg-pitch-800"
-                    >
-                      {demoPref ? 'Mute demo' : 'Follow demo'}
-                    </button>
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    {supportedMatches.map((target) => {
+                      const enabled =
+                        sub.preferences.find((p) => p.matchId === target.id)?.enabled ?? false;
+                      return (
+                        <button
+                          key={target.id}
+                          type="button"
+                          onClick={() => void handleToggle(sub, target.id, !enabled)}
+                          className="kb-focus rounded-[var(--radius-control)] border border-[#CCCCCC] bg-white px-2.5 py-1.5 font-semibold text-[#222222] hover:bg-[#F5F5F5]"
+                        >
+                          {enabled ? `Mute ${target.label}` : `Follow ${target.label}`}
+                        </button>
+                      );
+                    })}
                     <button
                       type="button"
                       onClick={() => void handleRemove(sub.id)}
-                      className="kb-focus rounded-lg border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 font-medium text-red-200 hover:bg-red-500/20"
+                      className="kb-focus rounded-[var(--radius-control)] border border-[#D32F2F]/40 bg-[#FDECEC] px-2.5 py-1.5 font-semibold text-[#B71C1C] hover:bg-[#FEE2E2]"
                     >
                       Remove
                     </button>

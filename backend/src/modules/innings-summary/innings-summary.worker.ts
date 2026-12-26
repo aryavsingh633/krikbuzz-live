@@ -11,9 +11,23 @@ import {
   deferInningsSummaryJobWithoutPenalty,
   failOrRetryInningsSummaryJob,
   loadCompletedInningsSummaryContext,
+  markInningsSummaryJobDoneIfSummaryExists,
 } from './innings-summary.repository.js';
 import type { InningsSummaryService } from './innings-summary.service.js';
 import type { InningsSummaryBroadcastEvent } from './innings-summary.types.js';
+
+/** Uses longer bounded backoff for transient network/timeout blips so 3 attempts aren't burned in ~20s. */
+export function computeSummaryRetryBackoffMs(
+  attempt: number,
+  errorCode: string,
+  random: () => number = Math.random,
+): number {
+  if (errorCode === 'AI_NETWORK_ERROR' || errorCode === 'AI_TIMEOUT') {
+    const base = Math.min(180_000, 30_000 * 3 ** Math.max(0, attempt - 1)); // 30s -> 90s -> 180s
+    return Math.round(base * (0.8 + random() * 0.4));
+  }
+  return computeRetryBackoffMs(attempt, random);
+}
 
 export interface InningsSummaryWorkerConfig {
   readonly enabled: boolean;
@@ -104,20 +118,33 @@ export class AiInningsSummaryWorker {
     let failed = 0;
 
     for (const job of claimed) {
+      // Strictly never regenerate or consume AI quota if a canonical summary already exists.
+      const alreadySaved = await markInningsSummaryJobDoneIfSummaryExists(
+        this.prisma,
+        job,
+        this.workerId,
+      );
+      if (alreadySaved) {
+        completed += 1;
+        continue;
+      }
+
       const context = await loadCompletedInningsSummaryContext(this.prisma, job.payload);
       if (!context) {
         const res = await failOrRetryInningsSummaryJob(this.prisma, {
           job,
           workerId: this.workerId,
           reasonCode: 'COMPLETED_INNINGS_NOT_FOUND',
-          backoffMs: computeRetryBackoffMs(job.attempts),
+          backoffMs: computeSummaryRetryBackoffMs(job.attempts, 'COMPLETED_INNINGS_NOT_FOUND'),
           permanent: true,
         });
         if (res === 'FAILED') failed += 1;
         continue;
       }
 
-      const gen = await this.service.generateSummary(context);
+      const gen = await this.service.generateSummary(context, {
+        previousValidationError: job.lastError ?? null,
+      });
       if (!gen.ok) {
         if (isRecoverableQuotaErrorCode(gen.errorCode)) {
           const didDefer = await deferInningsSummaryJobWithoutPenalty(this.prisma, {
@@ -133,7 +160,7 @@ export class AiInningsSummaryWorker {
           job,
           workerId: this.workerId,
           reasonCode: gen.errorCode,
-          backoffMs: gen.retryAfterMs ?? computeRetryBackoffMs(job.attempts),
+          backoffMs: gen.retryAfterMs ?? computeSummaryRetryBackoffMs(job.attempts, gen.errorCode),
           permanent: gen.permanent,
         });
         if (res === 'FAILED') failed += 1;

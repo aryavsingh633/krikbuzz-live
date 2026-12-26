@@ -116,6 +116,8 @@ export interface CreateAppOptions {
   onChatMessageCommitted?: (event: ChatBroadcastEvent) => void;
   /** Optional shared SimulatorService for the demo match (ensures API & scheduler share cache). */
   demoSimulatorService?: SimulatorService;
+  /** Optional map of pre-initialized SimulatorService instances keyed by match ID. */
+  simulatorServices?: Record<string, SimulatorService>;
 }
 
 /**
@@ -220,6 +222,11 @@ export function createApp(options: CreateAppOptions = {}) {
     const simulatorServices = new Map<string, SimulatorService>();
     if (options.demoSimulatorService) {
       simulatorServices.set(DEMO_MATCH_ID, options.demoSimulatorService);
+    }
+    if (options.simulatorServices) {
+      for (const [id, svc] of Object.entries(options.simulatorServices)) {
+        simulatorServices.set(id, svc);
+      }
     }
     const getSimulatorService = (matchId: string) => {
       let existing = simulatorServices.get(matchId);

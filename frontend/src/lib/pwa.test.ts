@@ -192,8 +192,8 @@ describe('Phase 13.2 (B2) — Web App Manifest & Icons', () => {
     expect(manifest.start_url).toBe('/matches/demo');
     expect(manifest.scope).toBe('/');
     expect(manifest.display).toBe('standalone');
-    expect(manifest.theme_color).toBe('#070d18');
-    expect(manifest.background_color).toBe('#070d18');
+    expect(manifest.theme_color).toBe('#009270');
+    expect(manifest.background_color).toBe('#E3E6E3');
 
     const maskable = manifest.icons.find((i) => i.purpose === 'maskable');
     expect(maskable).toBeDefined();
@@ -214,7 +214,7 @@ describe('Phase 13.2 (B2) — Web App Manifest & Icons', () => {
   it('wires manifest, theme-color, and mobile icons into index.html', () => {
     const html = readFileSync(INDEX_HTML_PATH, 'utf8');
     expect(html).toContain('rel="manifest" href="/manifest.webmanifest"');
-    expect(html).toContain('name="theme-color" content="#070d18"');
+    expect(html).toContain('name="theme-color" content="#009270"');
     expect(html).toContain('rel="apple-touch-icon"');
   });
 });

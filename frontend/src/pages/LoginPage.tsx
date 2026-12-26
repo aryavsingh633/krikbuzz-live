@@ -2,7 +2,9 @@ import { useState, type FormEvent } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { AuthApiError } from '../api/auth';
 import { AppShell } from '../components/AppShell';
+import { BrandLogo } from '../components/BrandLogo';
 import { EyeIcon, EyeOffIcon } from '../components/Icons';
+import { Button } from '../components/ui';
 import { useAuth } from '../context/AuthContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { getSafeRedirectPath } from '../lib/match-ui';
@@ -57,19 +59,22 @@ export function LoginPage() {
   return (
     <AppShell maxWidth="md">
       <section className="kb-card my-6 p-6 sm:my-10 sm:p-7">
-        <div className="mb-6 space-y-1">
-          <h1 className="text-2xl font-bold tracking-tight text-white">Sign in</h1>
-          <p className="text-sm text-slate-400">
-            Access predictions, live fan chat, and your profile. Sessions are kept in memory only;
-            refreshing the page requires signing in again.
-          </p>
+        <div className="mb-6 space-y-3">
+          <BrandLogo compact variant="light" />
+          <div>
+            <h1 className="kb-heading-page text-2xl">Sign in</h1>
+            <p className="mt-1 text-sm text-[var(--color-text-secondary)]">
+              Access predictions, live fan chat, and your profile. Your session persists across
+              refreshes until it expires or you sign out.
+            </p>
+          </div>
         </div>
 
         {!isOnline && (
           <div
             role="status"
             aria-live="polite"
-            className="mb-4 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200"
+            className="mb-4 rounded-[var(--radius-control)] border border-[var(--color-status-warning)]/35 bg-[var(--color-status-warning)]/10 px-3.5 py-2.5 text-xs text-[var(--color-status-warning-text)]"
           >
             You are offline. Reconnect to the internet to sign in.
           </div>
@@ -78,15 +83,15 @@ export function LoginPage() {
         {error && (
           <div
             role="alert"
-            className="mb-4 rounded-lg border border-red-500/40 bg-red-950/40 px-3.5 py-2.5 text-sm text-red-200"
+            className="mb-4 rounded-[var(--radius-control)] border border-[#D32F2F]/40 bg-[#FDECEC] px-3.5 py-2.5 text-sm font-medium text-[#B71C1C]"
           >
             {error}
           </div>
         )}
 
         <form onSubmit={handleSubmit} className="space-y-4" noValidate>
-          <div className="space-y-1">
-            <label htmlFor="login-email" className="block text-sm font-medium text-slate-200">
+          <div className="space-y-1.5">
+            <label htmlFor="login-email" className="block text-xs font-semibold text-[var(--color-text-primary)]">
               Email
             </label>
             <input
@@ -103,18 +108,18 @@ export function LoginPage() {
               disabled={isSubmitting}
               aria-invalid={Boolean(fieldErrors.email)}
               aria-describedby={fieldErrors.email ? 'login-email-error' : undefined}
-              className="kb-focus w-full rounded-lg border border-pitch-700 bg-pitch-950 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 disabled:opacity-60"
+              className="kb-focus min-h-11 w-full rounded-[var(--radius-control)] border border-[var(--color-border-default)] bg-[var(--color-bg-base)] px-3.5 py-2.5 text-sm text-[var(--color-text-primary)] placeholder:text-[var(--color-text-secondary)]/70 disabled:opacity-60"
               placeholder="fan@example.com"
             />
             {fieldErrors.email && (
-              <p id="login-email-error" className="text-xs text-red-300">
+              <p id="login-email-error" role="alert" className="text-xs font-semibold text-[#B71C1C]">
                 {fieldErrors.email}
               </p>
             )}
           </div>
 
-          <div className="space-y-1">
-            <label htmlFor="login-password" className="block text-sm font-medium text-slate-200">
+          <div className="space-y-1.5">
+            <label htmlFor="login-password" className="block text-xs font-semibold text-[var(--color-text-primary)]">
               Password
             </label>
             <div className="relative">
@@ -132,7 +137,7 @@ export function LoginPage() {
                 disabled={isSubmitting}
                 aria-invalid={Boolean(fieldErrors.password)}
                 aria-describedby={fieldErrors.password ? 'login-password-error' : undefined}
-                className="kb-focus w-full rounded-lg border border-pitch-700 bg-pitch-950 py-2.5 pl-3.5 pr-11 text-sm text-white placeholder-slate-500 disabled:opacity-60"
+                className="kb-focus min-h-11 w-full rounded-[var(--radius-control)] border border-[var(--color-border-default)] bg-[var(--color-bg-base)] py-2.5 pl-3.5 pr-11 text-sm text-[var(--color-text-primary)] placeholder:text-[var(--color-text-secondary)]/70 disabled:opacity-60"
                 placeholder="Enter your password"
               />
               <button
@@ -140,30 +145,33 @@ export function LoginPage() {
                 onClick={() => setShowPassword((v) => !v)}
                 aria-label={showPassword ? 'Hide password' : 'Show password'}
                 aria-pressed={showPassword}
-                className="kb-focus absolute inset-y-0 right-0 inline-flex w-10 items-center justify-center rounded-r-lg text-slate-400 hover:text-slate-200"
+                className="kb-focus absolute inset-y-0 right-0 inline-flex w-11 items-center justify-center rounded-r-[var(--radius-control)] text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
               >
                 {showPassword ? <EyeOffIcon /> : <EyeIcon />}
               </button>
             </div>
             {fieldErrors.password && (
-              <p id="login-password-error" className="text-xs text-red-300">
+              <p id="login-password-error" role="alert" className="text-xs font-semibold text-[#B71C1C]">
                 {fieldErrors.password}
               </p>
             )}
           </div>
 
-          <button
+          <Button
             type="submit"
-            disabled={isSubmitting || !isOnline}
-            className="kb-focus w-full rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
+            variant="primary"
+            size="lg"
+            loading={isSubmitting}
+            disabled={!isOnline}
+            className="w-full"
           >
             {!isOnline ? 'Offline — Reconnect to sign in' : isSubmitting ? 'Signing in…' : 'Sign in'}
-          </button>
+          </Button>
         </form>
 
-        <p className="mt-5 text-center text-sm text-slate-400">
+        <p className="mt-5 text-center text-sm text-[var(--color-text-secondary)]">
           New to Krikbuzz Live?{' '}
-          <Link to="/signup" className="kb-focus font-semibold text-emerald-400 hover:text-emerald-300">
+          <Link to="/signup" className="kb-focus font-semibold text-[var(--color-accent-primary-text)] hover:text-[var(--color-accent-primary)]">
             Create an account
           </Link>
         </p>

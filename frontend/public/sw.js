@@ -397,7 +397,7 @@ async function handleNavigationFetch(request) {
     const fallback = (await findInShellCaches('/index.html')) || (await findInShellCaches('/'));
     if (fallback) return fallback;
     return new Response(
-      '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Krikbuzz Live — Offline</title><style>body{background:#070d18;color:#f1f5f9;font-family:system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:24px;margin:0;text-align:center}.card{max-width:420px;background:#0d1626;border:1px solid #273754;border-radius:14px;padding:24px}h1{font-size:20px;margin:0 0 8px}p{font-size:14px;color:#94a3b8;line-height:1.5;margin:0}</style></head><body><div class="card"><h1>You are offline</h1><p>Reconnect to the internet once to load Krikbuzz Live and save the latest cricket scorecard for offline viewing.</p></div></body></html>',
+      '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Krikbuzz Live — Offline</title><style>body{background:#080D17;color:#F8FAFC;font-family:system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:24px;margin:0;text-align:center}.card{max-width:420px;background:#111827;border:1px solid #1E293B;border-radius:14px;padding:24px}h1{font-size:20px;margin:0 0 8px}p{font-size:14px;color:#94A3B8;line-height:1.5;margin:0}</style></head><body><div class="card"><h1>You are offline</h1><p>Reconnect to the internet once to load Krikbuzz Live and save the latest cricket scorecard for offline viewing.</p></div></body></html>',
       { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
     );
   }
@@ -418,7 +418,9 @@ async function handleStaticAssetFetch(request, url) {
         ? contentType.includes('css')
         : url.pathname.endsWith('.png')
           ? contentType.includes('image/png')
-          : true;
+          : url.pathname.endsWith('.woff2')
+            ? contentType.includes('woff2') || contentType.includes('font/')
+            : true;
 
   if (isExpectedType && networkRes.type === 'basic') {
     const cacheName = activeShellCacheName;

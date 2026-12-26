@@ -8,20 +8,30 @@ import {
   type MyPredictionsResponse,
 } from '../api/predictions';
 import { AppShell } from '../components/AppShell';
-import { RefreshIcon, UserIcon } from '../components/Icons';
+import { LogOutIcon, RefreshIcon } from '../components/Icons';
 import { PushSubscriptionsCard } from '../components/PushSubscriptionsCard';
 import {
+  Badge,
+  Button,
   Card,
+  DataTableContainer,
   EmptyState,
   ErrorBanner,
   LoadingBlock,
   SectionHeader,
-  StatusPill,
+  StatCard,
 } from '../components/ui';
 import { useAuth } from '../context/AuthContext';
+import { getUserInitials } from '../lib/match-ui';
+
+const PROFILE_MATCH_OPTIONS = [
+  { id: 'demo', label: 'IND vs AUS (demo)' },
+  { id: 'demo-2', label: 'ENG vs SA (demo-2)' },
+] as const;
 
 export function ProfilePage() {
   const { user, token, logout } = useAuth();
+  const [selectedMatchId, setSelectedMatchId] = useState<string>('demo');
   const [predictions, setPredictions] = useState<MyPredictionsResponse | null>(null);
   const [standing, setStanding] = useState<LeaderboardEntry | null>(null);
   const [loading, setLoading] = useState(true);
@@ -38,8 +48,8 @@ export function ProfilePage() {
     setError(null);
     try {
       const [predRes, lbRes] = await Promise.all([
-        fetchMyPredictionsRequest('demo', token, undefined, controller.signal),
-        fetchLeaderboardRequest('demo', 'all', undefined, controller.signal),
+        fetchMyPredictionsRequest(selectedMatchId, token, undefined, controller.signal),
+        fetchLeaderboardRequest(selectedMatchId, 'all', undefined, controller.signal),
       ]);
       if (controller.signal.aborted) return;
       setHasLoaded(true);
@@ -51,7 +61,7 @@ export function ProfilePage() {
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [token, user]);
+  }, [selectedMatchId, token, user]);
 
   useEffect(() => {
     setHasLoaded(false);
@@ -67,88 +77,93 @@ export function ProfilePage() {
         <Card>
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="flex items-center gap-3.5">
-              <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-emerald-500/35 bg-emerald-500/15 text-emerald-300">
-                <UserIcon className="h-6 w-6" />
-              </div>
+              <span
+                aria-hidden="true"
+                className="flex h-13 w-13 shrink-0 items-center justify-center rounded-full border border-[var(--color-accent-primary)]/40 bg-[var(--color-accent-primary)]/16 font-[var(--font-display)] text-lg font-bold text-[var(--color-accent-primary-text)]"
+              >
+                {getUserInitials(user.name)}
+              </span>
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h1 className="truncate text-xl font-bold text-white">{user.name}</h1>
-                  <StatusPill tone={user.role === 'ADMIN' ? 'sky' : 'emerald'}>
-                    {user.role}
-                  </StatusPill>
+                  <h1 className="kb-heading-page truncate text-xl">{user.name}</h1>
+                  <Badge tone={user.role === 'ADMIN' ? 'sky' : 'emerald'}>{user.role}</Badge>
                 </div>
-                <p className="mt-0.5 truncate text-sm text-slate-400">{user.email}</p>
+                <p className="mt-0.5 truncate text-sm text-[var(--color-text-secondary)]">
+                  {user.email}
+                </p>
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
               <Link
-                to="/matches/demo"
-                className="kb-focus rounded-lg border border-pitch-700 bg-pitch-850 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-pitch-800"
+                to={`/matches/${encodeURIComponent(selectedMatchId)}`}
+                className="kb-focus inline-flex min-h-10 items-center rounded-[var(--radius-control)] border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-3.5 py-2 text-xs font-semibold text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)]"
               >
                 Open Match Centre
               </Link>
-              <button
-                type="button"
-                onClick={logout}
-                className="kb-focus rounded-lg border border-red-500/40 bg-red-500/10 px-3.5 py-2 text-xs font-semibold text-red-200 hover:bg-red-500/20"
-              >
-                Sign out
-              </button>
+              <Button variant="danger" size="md" onClick={logout}>
+                <LogOutIcon className="h-3.5 w-3.5" />
+                <span>Sign out</span>
+              </Button>
             </div>
           </div>
 
+          <div
+            role="group"
+            aria-label="Select match for profile statistics"
+            className="mt-4 flex flex-wrap items-center gap-2"
+          >
+            <span className="text-[11px] font-bold uppercase tracking-wide text-[var(--color-text-secondary)]">
+              Match Scope:
+            </span>
+            {PROFILE_MATCH_OPTIONS.map((opt) => {
+              const selected = opt.id === selectedMatchId;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => setSelectedMatchId(opt.id)}
+                  className={
+                    selected
+                      ? 'kb-focus rounded-[var(--radius-chip)] bg-[#009270] px-2.5 py-1 text-xs font-bold text-white'
+                      : 'kb-focus rounded-[var(--radius-chip)] border border-[#CCCCCC] bg-[#F5F5F5] px-2.5 py-1 text-xs font-semibold text-[#222222] hover:bg-[#E8E8E8]'
+                  }
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
           <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-4">
-            <div className="kb-card-muted p-3.5">
-              <p className="text-[11px] font-medium uppercase tracking-wide text-slate-400">
-                Leaderboard Rank
-              </p>
-              <p className="mt-1 text-2xl font-bold tabular-nums text-white">
-                {standing ? `#${standing.rank}` : '—'}
-              </p>
-            </div>
-            <div className="kb-card-muted p-3.5">
-              <p className="text-[11px] font-medium uppercase tracking-wide text-slate-400">
-                Total Points
-              </p>
-              <p className="mt-1 text-2xl font-bold tabular-nums text-emerald-300">
-                {standing ? standing.points : hasLoaded ? 0 : '—'}
-              </p>
-            </div>
-            <div className="kb-card-muted p-3.5">
-              <p className="text-[11px] font-medium uppercase tracking-wide text-slate-400">
-                Exact Hits
-              </p>
-              <p className="mt-1 text-2xl font-bold tabular-nums text-sky-300">
-                {standing ? standing.exactHits : hasLoaded ? 0 : '—'}
-              </p>
-            </div>
-            <div className="kb-card-muted p-3.5">
-              <p className="text-[11px] font-medium uppercase tracking-wide text-slate-400">
-                Settled Picks
-              </p>
-              <p className="mt-1 text-2xl font-bold tabular-nums text-slate-200">
-                {standing ? standing.settledPredictions : hasLoaded ? 0 : '—'}
-              </p>
-            </div>
+            <StatCard label="Leaderboard Rank" value={standing ? `#${standing.rank}` : '—'} />
+            <StatCard
+              label="Total Points"
+              value={standing ? standing.points : hasLoaded ? 0 : '—'}
+              accent="primary"
+            />
+            <StatCard
+              label="Exact Hits"
+              value={standing ? standing.exactHits : hasLoaded ? 0 : '—'}
+            />
+            <StatCard
+              label="Settled Picks"
+              value={standing ? standing.settledPredictions : hasLoaded ? 0 : '—'}
+            />
           </div>
         </Card>
 
         <Card labelledBy="profile-predictions-heading">
           <SectionHeader
             id="profile-predictions-heading"
-            title="Recent Prediction History (Demo Match)"
-            subtitle="Loaded from GET /api/matches/demo/predictions/me (up to 10 most recent)"
+            title={`Recent Prediction History (${selectedMatchId})`}
+            subtitle={`Loaded from GET /api/matches/${selectedMatchId}/predictions/me (up to 10 most recent)`}
             action={
-              <button
-                type="button"
-                onClick={() => void loadStats()}
-                disabled={loading}
-                className="kb-focus inline-flex items-center gap-1.5 rounded-lg border border-pitch-700 bg-pitch-850 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-pitch-800 disabled:opacity-50"
-              >
+              <Button variant="secondary" size="sm" loading={loading} onClick={() => void loadStats()}>
                 <RefreshIcon className="h-3.5 w-3.5" />
-                Refresh
-              </button>
+                <span>Refresh</span>
+              </Button>
             }
           />
 
@@ -160,22 +175,22 @@ export function ProfilePage() {
             ) : !predictions || predictions.predictions.length === 0 ? (
               <EmptyState
                 title="No predictions yet"
-                description="Head to the demo match centre and pick a run bucket for the upcoming over."
+                description="Head to the selected match centre and pick a run bucket for the upcoming over."
                 action={
                   <Link
-                    to="/matches/demo"
-                    className="kb-focus rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+                    to={`/matches/${encodeURIComponent(selectedMatchId)}?tab=predictions`}
+                    className="kb-focus inline-flex min-h-10 items-center rounded-[var(--radius-control)] bg-[var(--color-accent-primary)] px-4 py-2 text-xs font-semibold text-[var(--color-text-on-accent)] hover:bg-[var(--color-accent-primary-hover)]"
                   >
                     Make a Prediction
                   </Link>
                 }
               />
             ) : (
-              <div className="kb-scrollbar-subtle overflow-x-auto">
+              <DataTableContainer>
                 <table className="w-full min-w-[480px] text-left text-sm">
                   <caption className="sr-only">Your recent demo match predictions</caption>
                   <thead>
-                    <tr className="border-b border-pitch-800 text-xs uppercase tracking-wide text-slate-400">
+                    <tr className="border-b border-[var(--color-border-subtle)] text-[11px] uppercase tracking-wider text-[var(--color-text-secondary)]">
                       <th scope="col" className="pb-2 pr-3">Cycle / Over</th>
                       <th scope="col" className="pb-2 pr-3">Your Pick</th>
                       <th scope="col" className="pb-2 pr-3">Actual</th>
@@ -183,18 +198,20 @@ export function ProfilePage() {
                       <th scope="col" className="pb-2 text-right">Points</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-pitch-800/70">
+                  <tbody className="divide-y divide-[var(--color-border-subtle)]/70 tabular-nums">
                     {predictions.predictions.map((p) => (
                       <tr key={p.id}>
-                        <td className="py-2.5 pr-3 text-slate-200 tabular-nums">
+                        <td className="py-2.5 pr-3 text-[var(--color-text-primary)]">
                           C#{p.cycleNumber} · Inn {p.innings} · Ov {p.over}
                         </td>
-                        <td className="py-2.5 pr-3 font-semibold text-white">{p.bucket}</td>
-                        <td className="py-2.5 pr-3 text-slate-300 tabular-nums">
+                        <td className="py-2.5 pr-3 font-semibold text-[var(--color-accent-predict-text)]">
+                          {p.bucket}
+                        </td>
+                        <td className="py-2.5 pr-3 text-[var(--color-text-secondary)]">
                           {p.actualBucket ? `${p.actualBucket} (${p.actualRuns ?? 0}r)` : '—'}
                         </td>
                         <td className="py-2.5 pr-3">
-                          <StatusPill
+                          <Badge
                             tone={
                               p.status === 'SETTLED'
                                 ? 'emerald'
@@ -204,13 +221,13 @@ export function ProfilePage() {
                             }
                           >
                             {p.status}
-                          </StatusPill>
+                          </Badge>
                         </td>
                         <td
-                          className={`py-2.5 text-right font-semibold tabular-nums ${
+                          className={`py-2.5 text-right font-semibold ${
                             p.status === 'SETTLED' && (p.pointsAwarded ?? 0) > 0
-                              ? 'text-emerald-300'
-                              : 'text-slate-400'
+                              ? 'text-[var(--color-accent-primary-text)]'
+                              : 'text-[var(--color-text-secondary)]'
                           }`}
                         >
                           {formatPointsLabel(p.status, p.pointsAwarded)}
@@ -219,7 +236,7 @@ export function ProfilePage() {
                     ))}
                   </tbody>
                 </table>
-              </div>
+              </DataTableContainer>
             )}
           </div>
         </Card>

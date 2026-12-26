@@ -163,6 +163,9 @@ describe('matches & admin simulate APIs (krikbuzz_test)', () => {
         legalBalls: number;
         remainingLegalBalls: number;
         extras: { total: number; wides: number; noBalls: number; byes: number; legByes: number };
+        strikerId: string | null;
+        nonStrikerId: string | null;
+        currentBowlerId: string | null;
         batting: Array<{ name: string; runs: number; balls: number; dismissal: string }>;
         bowling: Array<{ name: string; overs: string; runsConceded: number; wickets: number }>;
         fallOfWickets: Array<{ wicketNumber: number; scoreRuns: number; batterName: string }>;
@@ -184,6 +187,10 @@ describe('matches & admin simulate APIs (krikbuzz_test)', () => {
     expect(inn1.remainingLegalBalls).toBe(currentInnings.remainingLegalBalls);
     expect(inn1.batting.length).toBeGreaterThanOrEqual(2);
     expect(inn1.bowling.length).toBeGreaterThanOrEqual(1);
+    expect(typeof inn1.strikerId).toBe('string');
+    expect(typeof inn1.nonStrikerId).toBe('string');
+    expect(inn1.strikerId).not.toBe(inn1.nonStrikerId);
+    expect(typeof inn1.currentBowlerId).toBe('string');
     expect(inn1.fallOfWickets).toHaveLength(inn1.wickets);
     expect(
       inn1.extras.wides + inn1.extras.noBalls + inn1.extras.byes + inn1.extras.legByes,

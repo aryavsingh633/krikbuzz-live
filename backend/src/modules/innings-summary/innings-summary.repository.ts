@@ -1,5 +1,6 @@
 import type { Prisma, PrismaClient } from '../../generated/prisma/client.js';
 import { isPlainObject } from '../../utils/validators.js';
+import { calculateCurrentRunRate, formatOvers, roundRate } from '../scoring/index.js';
 import { buildInningsSummaryContext, type InningsSummaryDeliveryInput } from './innings-summary.context.js';
 import {
   buildInningsSummaryDedupeKey,
@@ -11,6 +12,7 @@ import {
   type InningsSummaryEntryStatus,
   type InningsSummaryHighlight,
   type InningsSummaryJobPayload,
+  type InningsSummaryMatchStats,
   type InningsSummarySnapshot,
 } from './innings-summary.types.js';
 
@@ -22,6 +24,7 @@ interface RawSummaryJobRow {
   max_attempts: number;
   worker_id: string;
   fencing_epoch: bigint;
+  last_error: string | null;
 }
 
 interface SummarySqlRow {
@@ -144,7 +147,7 @@ export async function claimPendingInningsSummaryJobs(
             attempts = j.attempts + 1
           FROM candidate_ids c
           WHERE j.id = c.id
-          RETURNING j.id, j.dedupe_key, j.payload, j.attempts, j.max_attempts, j.worker_id, j.fencing_epoch
+          RETURNING j.id, j.dedupe_key, j.payload, j.attempts, j.max_attempts, j.worker_id, j.fencing_epoch, j.last_error
         `
       : await tx.$queryRaw<RawSummaryJobRow[]>`
           WITH candidate_ids AS (
@@ -168,7 +171,7 @@ export async function claimPendingInningsSummaryJobs(
             attempts = j.attempts + 1
           FROM candidate_ids c
           WHERE j.id = c.id
-          RETURNING j.id, j.dedupe_key, j.payload, j.attempts, j.max_attempts, j.worker_id, j.fencing_epoch
+          RETURNING j.id, j.dedupe_key, j.payload, j.attempts, j.max_attempts, j.worker_id, j.fencing_epoch, j.last_error
         `;
 
     const claimed: ClaimedInningsSummaryJob[] = [];
@@ -191,6 +194,7 @@ export async function claimPendingInningsSummaryJobs(
         maxAttempts: row.max_attempts,
         workerId: row.worker_id,
         fencingEpoch: row.fencing_epoch,
+        lastError: row.last_error,
       });
     }
     return claimed;
@@ -340,6 +344,36 @@ export async function loadCompletedInningsSummaryContext(
     },
     { isolationLevel: 'RepeatableRead' },
   );
+}
+
+/**
+ * Atomically marks a claimed job DONE without calling the AI provider when a canonical
+ * `innings_summaries` row already exists for that innings (prevents duplicate AI calls).
+ */
+export async function markInningsSummaryJobDoneIfSummaryExists(
+  prisma: PrismaClient,
+  job: ClaimedInningsSummaryJob,
+  workerId: string,
+): Promise<boolean> {
+  return prisma.$transaction(async (tx) => {
+    const existing = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM innings_summaries
+      WHERE innings_id = ${job.payload.inningsId}::uuid
+      LIMIT 1
+    `;
+    if (existing.length === 0) return false;
+    const updated = await tx.$queryRaw<Array<{ id: string }>>`
+      UPDATE ai_jobs
+      SET status = 'DONE', lease_until = NULL, last_error = NULL, completed_at = clock_timestamp()
+      WHERE id = ${job.id}::uuid
+        AND status = 'PROCESSING'
+        AND worker_id = ${workerId}
+        AND fencing_epoch = ${job.fencingEpoch}
+        AND lease_until > clock_timestamp()
+      RETURNING id
+    `;
+    return updated.length > 0;
+  });
 }
 
 /**
@@ -499,7 +533,7 @@ export async function getInningsSummariesForMatch(
 ): Promise<{ status: 'OK'; data: InningsSummaryApiResponse } | { status: 'MATCH_NOT_FOUND' | 'CYCLE_NOT_FOUND' }> {
   const match = await prisma.match.findUnique({
     where: { id: matchId },
-    select: { id: true, currentCycleId: true },
+    select: { id: true, currentCycleId: true, maxOvers: true },
   });
   if (!match) return { status: 'MATCH_NOT_FOUND' };
 
@@ -562,6 +596,100 @@ export async function getInningsSummariesForMatch(
         `;
   const jobByDedupe = new Map(jobRows.map((j) => [j.dedupe_key, j]));
 
+  const missingCompletedInningsIds = inningsRows
+    .filter((inn) => inn.status === 'COMPLETED' && !summaryByInningsId.has(inn.id))
+    .map((inn) => inn.id);
+  const matchStatsByInningsId = new Map<string, InningsSummaryMatchStats>();
+  if (missingCompletedInningsIds.length > 0) {
+    const statRows = await prisma.$queryRaw<
+      Array<{
+        innings_id: string;
+        innings_number: number;
+        total_runs: number;
+        wickets: number;
+        legal_balls: number;
+        extras_total: number;
+        wides: number;
+        no_balls: number;
+        byes: number;
+        leg_byes: number;
+        target_runs: number | null;
+        bat_code: string;
+        bat_name: string;
+        bowl_code: string;
+        bowl_name: string;
+        fours: bigint;
+        sixes: bigint;
+      }>
+    >`
+      SELECT
+        i.id AS innings_id,
+        i.innings_number,
+        i.total_runs,
+        i.wickets,
+        i.legal_balls,
+        i.extras_total,
+        i.wides,
+        i.no_balls,
+        i.byes,
+        i.leg_byes,
+        i.target_runs,
+        bt.code AS bat_code,
+        bt.name AS bat_name,
+        bwt.code AS bowl_code,
+        bwt.name AS bowl_name,
+        COUNT(d.id) FILTER (WHERE d.batting_runs = 4)::bigint AS fours,
+        COUNT(d.id) FILTER (WHERE d.batting_runs = 6)::bigint AS sixes
+      FROM innings i
+      JOIN teams bt ON bt.id = i.batting_team_id
+      JOIN teams bwt ON bwt.id = i.bowling_team_id
+      LEFT JOIN ball_deliveries d ON d.innings_id = i.id
+      WHERE i.id = ANY(${missingCompletedInningsIds}::uuid[])
+      GROUP BY
+        i.id, i.innings_number, i.total_runs, i.wickets, i.legal_balls,
+        i.extras_total, i.wides, i.no_balls, i.byes, i.leg_byes, i.target_runs,
+        bt.code, bt.name, bwt.code, bwt.name
+    `;
+    for (const r of statRows) {
+      let marginText: string | null = null;
+      if (r.innings_number === 2 && r.target_runs !== null) {
+        const firstInningsRuns = r.target_runs - 1;
+        if (r.total_runs >= r.target_runs) {
+          const wktsLeft = Math.max(0, 10 - r.wickets);
+          marginText = `${r.bat_code} won by ${wktsLeft} wicket${wktsLeft === 1 ? '' : 's'}`;
+        } else if (r.total_runs === firstInningsRuns) {
+          marginText = 'Match tied';
+        } else {
+          const runMargin = firstInningsRuns - r.total_runs;
+          marginText = `${r.bowl_code} won by ${runMargin} run${runMargin === 1 ? '' : 's'}`;
+        }
+      }
+      matchStatsByInningsId.set(r.innings_id, {
+        battingTeam: { code: r.bat_code, name: r.bat_name },
+        bowlingTeam: { code: r.bowl_code, name: r.bowl_name },
+        totalRuns: r.total_runs,
+        wickets: r.wickets,
+        legalBalls: r.legal_balls,
+        maxOvers: match.maxOvers,
+        overs: formatOvers(r.legal_balls),
+        runRate: roundRate(calculateCurrentRunRate(r.total_runs, r.legal_balls)),
+        extras: {
+          total: r.extras_total,
+          wides: r.wides,
+          noBalls: r.no_balls,
+          byes: r.byes,
+          legByes: r.leg_byes,
+        },
+        boundaries: {
+          fours: Number(r.fours),
+          sixes: Number(r.sixes),
+        },
+        targetRuns: r.target_runs,
+        marginText,
+      });
+    }
+  }
+
   const entries: InningsSummaryApiEntry[] = inningsRows.map((inn) => {
     const summary = summaryByInningsId.get(inn.id) ?? null;
     const job = jobByDedupe.get(buildInningsSummaryDedupeKey(inn.id)) ?? null;
@@ -581,15 +709,17 @@ export async function getInningsSummariesForMatch(
     } else {
       status = 'PENDING';
     }
+    const isNoJob = inn.status === 'COMPLETED' && !summary && !job;
     return {
       inningsNumber: inn.innings_number === 2 ? 2 : 1,
       inningsId: inn.id,
       inningsStatus: inn.status,
       status,
-      errorCode: summary ? null : (job?.last_error ?? null),
+      errorCode: summary ? null : (job?.last_error ?? (isNoJob ? 'NO_SUMMARY_JOB' : null)),
       attempts: job?.attempts ?? 0,
       maxAttempts: job?.max_attempts ?? 0,
       summary,
+      matchStats: summary ? null : (matchStatsByInningsId.get(inn.id) ?? null),
     };
   });
 

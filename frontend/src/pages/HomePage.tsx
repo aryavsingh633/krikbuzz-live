@@ -1,283 +1,516 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { fetchMatchesRequest } from '../api/matches';
+import { fetchInningsSummariesRequest } from '../api/innings-summary';
+import {
+  fetchMatchAnalyticsRequest,
+  fetchMatchesWithMetaRequest,
+  fetchRecentBallsRequest,
+  fetchScorecardWithMetaRequest,
+  type SnapshotCacheSource,
+} from '../api/matches';
+import { fetchLeaderboardRequest, type LeaderboardEntry } from '../api/predictions';
 import { AppShell } from '../components/AppShell';
-import { ChevronRightIcon, RefreshIcon } from '../components/Icons';
-import { EmptyState, ErrorBanner, LoadingBlock, StatusPill } from '../components/ui';
-import { checkBackendHealth } from '../lib/health';
-import type { MatchSummary } from '../types/realtime';
+import {
+  FeaturedMatchCard,
+  FeaturedMatchSkeleton,
+  MatchSummaryCard,
+} from '../components/FeaturedMatchCard';
+import {
+  AiInsightsSection,
+  BackToTopButton,
+  InstallAppBanner,
+  LatestUpdatesSection,
+  MatchHighlightsSection,
+  PredictPreviewSection,
+  RecentResultsSection,
+  TopPerformersSection,
+  TopPredictorsSection,
+  type SectionAsyncState,
+} from '../components/HomeSections';
+import { RefreshIcon } from '../components/Icons';
+import { Button, EmptyState, ErrorBanner, StatusIndicator } from '../components/ui';
+import { useOnlineStatus } from '../hooks/useOnlineStatus';
+import { formatSyncedAt } from '../lib/pwa';
+import type {
+  BallEvent,
+  InningsSummaryApiResponse,
+  MatchAnalyticsDto,
+  MatchScorecard,
+  MatchSummary,
+} from '../types/realtime';
 
 type MatchesState =
   | { status: 'loading' }
-  | { status: 'loaded'; matches: MatchSummary[] }
+  | {
+      status: 'loaded';
+      matches: MatchSummary[];
+      source: SnapshotCacheSource;
+      syncedAt: string | null;
+    }
   | { status: 'error'; message: string };
 
-type HealthState =
-  | { status: 'loading' }
-  | { status: 'connected'; message: string }
-  | { status: 'error'; message: string };
-
-function MatchCard({ match }: { match: MatchSummary }) {
-  const inn = match.currentInnings;
-  const isLive = match.status === 'LIVE';
-  return (
-    <Link
-      to={`/matches/${encodeURIComponent(match.id)}`}
-      className="kb-focus kb-card group flex flex-col justify-between p-5 transition hover:border-emerald-500/50 hover:bg-pitch-850/95"
-    >
-      <div>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            {isLive ? (
-              <StatusPill tone="red">
-                <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-red-400 animate-pulse" />
-                LIVE
-              </StatusPill>
-            ) : (
-              <StatusPill tone="slate">COMPLETED</StatusPill>
-            )}
-            {match.isSimulated && <StatusPill tone="emerald">Simulated</StatusPill>}
-          </div>
-          <span className="font-mono text-xs text-slate-400">
-            T20 · Cycle #{match.cycleNumber}
-          </span>
-        </div>
-
-        <h3 className="mt-3 text-lg font-bold text-white transition group-hover:text-emerald-300">
-          {match.title}
-        </h3>
-        <p className="mt-0.5 text-xs text-slate-400">
-          {match.teamA.name} vs {match.teamB.name}
-        </p>
-
-        {inn ? (
-          <div className="kb-card-muted mt-4 flex items-center justify-between gap-3 px-4 py-3">
-            <div className="min-w-0">
-              <p className="text-xs font-medium uppercase tracking-wide text-slate-400">
-                Innings {inn.inningsNumber} · {inn.battingTeam}
-              </p>
-              <p className="mt-0.5 text-2xl font-bold tabular-nums text-white">
-                {inn.runs}/{inn.wickets}
-                <span className="ml-2 text-sm font-medium text-slate-300">
-                  ({inn.overs}/{match.maxOvers}.0 ov)
-                </span>
-              </p>
-            </div>
-            <div className="shrink-0 text-right text-xs">
-              <p className="text-slate-400">CRR</p>
-              <p className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-emerald-300">
-                {inn.runRate !== null ? inn.runRate.toFixed(2) : '—'}
-              </p>
-            </div>
-          </div>
-        ) : (
-          <p className="kb-card-muted mt-4 px-4 py-3 text-xs text-slate-400">
-            Match initialized — waiting for first delivery.
-          </p>
-        )}
-
-        {match.resultSummary && (
-          <p className="mt-3 text-xs font-medium text-emerald-300">{match.resultSummary}</p>
-        )}
-      </div>
-
-      <div className="mt-4 flex items-center justify-between border-t border-pitch-800/80 pt-3 text-xs font-semibold text-emerald-400">
-        <span>Open Match Centre</span>
-        <ChevronRightIcon className="h-4 w-4 transition group-hover:translate-x-0.5" />
-      </div>
-    </Link>
-  );
+function selectFeaturedMatch(
+  matches: ReadonlyArray<MatchSummary>,
+  selectedId: string | null,
+): MatchSummary | null {
+  if (matches.length === 0) return null;
+  if (selectedId) {
+    const chosen = matches.find((m) => m.id === selectedId);
+    if (chosen) return chosen;
+  }
+  return matches.find((m) => m.status === 'LIVE') ?? matches[0]!;
 }
 
+/**
+ * Full scrollable Cricbuzz-inspired Krikbuzz Live homepage portal:
+ * 1. Featured live match scoreboard (+ compact score strip)
+ * 2. Latest Match Updates (5-8 real deliveries)
+ * 3. Match Highlights (CRR, RRR, partnership, boundaries, extras, wickets)
+ * 4. Top Performers (leading batter & bowler from scorecard)
+ * 5. Predict & Win Points (virtual leaderboard points preview)
+ * 6. Top Predictors (lazy-loaded top 3 leaderboard entries)
+ * 7. AI Match Insights (lazy-loaded persisted summaries — ZERO AI quota consumed)
+ * 8. Recent Match Results (completed simulation cycles from analytics)
+ * 9. Install App promotional banner (hidden when standalone)
+ * 10. Professional footer (in AppShell)
+ */
 export function HomePage() {
+  const isOnline = useOnlineStatus();
   const [matchesState, setMatchesState] = useState<MatchesState>({ status: 'loading' });
-  const [health, setHealth] = useState<HealthState>({ status: 'loading' });
+  const [selectedMatchId, setSelectedMatchId] = useState<string | null>(null);
+  const selectedMatchIdRef = useRef<string | null>(null);
+  selectedMatchIdRef.current = selectedMatchId;
+  const [ballsState, setBallsState] = useState<SectionAsyncState<BallEvent[]>>({
+    status: 'idle',
+    data: null,
+    error: null,
+  });
+  const [scorecardState, setScorecardState] = useState<SectionAsyncState<MatchScorecard>>({
+    status: 'idle',
+    data: null,
+    error: null,
+  });
+  const [analyticsState, setAnalyticsState] = useState<SectionAsyncState<MatchAnalyticsDto>>({
+    status: 'idle',
+    data: null,
+    error: null,
+  });
+  const [leaderboardState, setLeaderboardState] = useState<SectionAsyncState<LeaderboardEntry[]>>({
+    status: 'idle',
+    data: null,
+    error: null,
+  });
+  const [insightsState, setInsightsState] = useState<SectionAsyncState<InningsSummaryApiResponse>>({
+    status: 'idle',
+    data: null,
+    error: null,
+  });
+
   const matchesAbortRef = useRef<AbortController | null>(null);
-  const healthAbortRef = useRef<AbortController | null>(null);
+  const secondaryAbortRef = useRef<AbortController | null>(null);
+  const leaderboardFetchedRef = useRef<string | null>(null);
+  const insightsFetchedRef = useRef<string | null>(null);
+
+  const loadSecondaryMatchData = useCallback(async (match: MatchSummary) => {
+    secondaryAbortRef.current?.abort();
+    const controller = new AbortController();
+    secondaryAbortRef.current = controller;
+
+    const sinceSeq = Math.max(0, match.lastSeq - 8);
+    setBallsState((prev) => (prev.data ? prev : { status: 'loading', data: null, error: null }));
+    setScorecardState((prev) => (prev.data ? prev : { status: 'loading', data: null, error: null }));
+    setAnalyticsState((prev) => (prev.data ? prev : { status: 'loading', data: null, error: null }));
+
+    const [ballsRes, scorecardRes, analyticsRes] = await Promise.allSettled([
+      fetchRecentBallsRequest(match.id, sinceSeq, undefined, controller.signal),
+      fetchScorecardWithMetaRequest(match.id, undefined, controller.signal),
+      fetchMatchAnalyticsRequest(match.id, undefined, undefined, controller.signal),
+    ]);
+
+    if (controller.signal.aborted) return;
+
+    if (ballsRes.status === 'fulfilled') {
+      setBallsState({ status: 'loaded', data: ballsRes.value, error: null });
+    } else {
+      setBallsState({
+        status: 'error',
+        data: null,
+        error: ballsRes.reason instanceof Error ? ballsRes.reason.message : 'Unable to load balls',
+      });
+    }
+
+    if (scorecardRes.status === 'fulfilled') {
+      setScorecardState({ status: 'loaded', data: scorecardRes.value.scorecard, error: null });
+    } else {
+      setScorecardState({
+        status: 'error',
+        data: null,
+        error:
+          scorecardRes.reason instanceof Error
+            ? scorecardRes.reason.message
+            : 'Unable to load scorecard',
+      });
+    }
+
+    if (analyticsRes.status === 'fulfilled') {
+      setAnalyticsState({ status: 'loaded', data: analyticsRes.value, error: null });
+    } else {
+      setAnalyticsState({
+        status: 'error',
+        data: null,
+        error:
+          analyticsRes.reason instanceof Error
+            ? analyticsRes.reason.message
+            : 'Unable to load analytics',
+      });
+    }
+  }, []);
 
   const loadMatches = useCallback(async () => {
     matchesAbortRef.current?.abort();
     const controller = new AbortController();
     matchesAbortRef.current = controller;
     setMatchesState({ status: 'loading' });
+    leaderboardFetchedRef.current = null;
+    insightsFetchedRef.current = null;
+
     try {
-      const matches = await fetchMatchesRequest(undefined, controller.signal);
+      const result = await fetchMatchesWithMetaRequest(undefined, controller.signal);
       if (controller.signal.aborted) return;
-      setMatchesState({ status: 'loaded', matches });
+      setMatchesState({
+        status: 'loaded',
+        matches: result.matches,
+        source: result.source,
+        syncedAt: result.syncedAt,
+      });
+      const featured = selectFeaturedMatch(result.matches, selectedMatchIdRef.current);
+      if (featured) {
+        void loadSecondaryMatchData(featured);
+      }
     } catch (err) {
       if (controller.signal.aborted) return;
       setMatchesState({
         status: 'error',
-        message: err instanceof Error ? err.message : 'Unable to load live matches',
+        message: err instanceof Error ? err.message : 'Unable to load matches',
       });
     }
-  }, []);
-
-  const verifyHealth = useCallback(async () => {
-    healthAbortRef.current?.abort();
-    const controller = new AbortController();
-    healthAbortRef.current = controller;
-    setHealth({ status: 'loading' });
-    try {
-      const result = await checkBackendHealth(fetch, controller.signal);
-      if (controller.signal.aborted) return;
-      setHealth(
-        result.connected
-          ? { status: 'connected', message: result.message }
-          : { status: 'error', message: result.message },
-      );
-    } catch (err) {
-      if (controller.signal.aborted) return;
-      setHealth({
-        status: 'error',
-        message: err instanceof Error ? err.message : 'Unable to reach backend API',
-      });
-    }
-  }, []);
+  }, [loadSecondaryMatchData]);
 
   useEffect(() => {
     void loadMatches();
-    void verifyHealth();
     return () => {
       matchesAbortRef.current?.abort();
-      healthAbortRef.current?.abort();
+      secondaryAbortRef.current?.abort();
     };
-  }, [loadMatches, verifyHealth]);
+  }, [loadMatches]);
+
+  const loadedMatches = matchesState.status === 'loaded' ? matchesState.matches : [];
+  const featuredMatch = selectFeaturedMatch(loadedMatches, selectedMatchId);
+  const secondaryMatches = featuredMatch
+    ? loadedMatches.filter((m) => m.id !== featuredMatch.id)
+    : [];
+  const isStaleOrOffline =
+    !isOnline || (matchesState.status === 'loaded' && matchesState.source === 'cache');
+  const activeMatchId = featuredMatch?.id ?? 'demo';
+  const activeMatchIdRef = useRef(activeMatchId);
+  activeMatchIdRef.current = activeMatchId;
+
+  const handleSelectPreview = useCallback(
+    (matchId: string) => {
+      const target = loadedMatches.find((m) => m.id === matchId);
+      if (!target || target.id === activeMatchId) return;
+      setSelectedMatchId(matchId);
+      leaderboardFetchedRef.current = null;
+      insightsFetchedRef.current = null;
+      setBallsState({ status: 'loading', data: null, error: null });
+      setScorecardState({ status: 'loading', data: null, error: null });
+      setAnalyticsState({ status: 'loading', data: null, error: null });
+      setLeaderboardState({ status: 'idle', data: null, error: null });
+      setInsightsState({ status: 'idle', data: null, error: null });
+      void loadSecondaryMatchData(target);
+      if (isOnline) {
+        leaderboardFetchedRef.current = target.id;
+        insightsFetchedRef.current = target.id;
+        setLeaderboardState({ status: 'loading', data: null, error: null });
+        setInsightsState({ status: 'loading', data: null, error: null });
+        void fetchLeaderboardRequest(target.id, 'all')
+          .then((res) => {
+            if (selectedMatchIdRef.current !== target.id) return;
+            setLeaderboardState({ status: 'loaded', data: res.leaderboard, error: null });
+          })
+          .catch((err) => {
+            if (selectedMatchIdRef.current !== target.id) return;
+            setLeaderboardState({
+              status: 'error',
+              data: null,
+              error: err instanceof Error ? err.message : 'Unable to load leaderboard',
+            });
+          });
+        void fetchInningsSummariesRequest(target.id)
+          .then((res) => {
+            if (selectedMatchIdRef.current !== target.id) return;
+            setInsightsState({ status: 'loaded', data: res, error: null });
+          })
+          .catch((err) => {
+            if (selectedMatchIdRef.current !== target.id) return;
+            setInsightsState({
+              status: 'error',
+              data: null,
+              error: err instanceof Error ? err.message : 'Unable to load AI summaries',
+            });
+          });
+      }
+    },
+    [activeMatchId, isOnline, loadSecondaryMatchData, loadedMatches],
+  );
+
+  // Below-the-fold lazy fetch: Top Predictors
+  const handleLeaderboardVisible = useCallback(() => {
+    if (!isOnline || leaderboardFetchedRef.current === activeMatchId) return;
+    const requestedId = activeMatchId;
+    leaderboardFetchedRef.current = requestedId;
+    setLeaderboardState({ status: 'loading', data: null, error: null });
+    void fetchLeaderboardRequest(requestedId, 'all')
+      .then((res) => {
+        if (activeMatchIdRef.current !== requestedId) return;
+        setLeaderboardState({ status: 'loaded', data: res.leaderboard, error: null });
+      })
+      .catch((err) => {
+        if (activeMatchIdRef.current !== requestedId) return;
+        setLeaderboardState({
+          status: 'error',
+          data: null,
+          error: err instanceof Error ? err.message : 'Unable to load leaderboard',
+        });
+      });
+  }, [activeMatchId, isOnline]);
+
+  // Below-the-fold lazy fetch: Persisted AI Innings Summaries (zero AI generation / zero quota!)
+  const handleInsightsVisible = useCallback(() => {
+    if (!isOnline || insightsFetchedRef.current === activeMatchId) return;
+    const requestedId = activeMatchId;
+    insightsFetchedRef.current = requestedId;
+    setInsightsState({ status: 'loading', data: null, error: null });
+    void fetchInningsSummariesRequest(requestedId)
+      .then((res) => {
+        if (activeMatchIdRef.current !== requestedId) return;
+        setInsightsState({ status: 'loaded', data: res, error: null });
+      })
+      .catch((err) => {
+        if (activeMatchIdRef.current !== requestedId) return;
+        setInsightsState({
+          status: 'error',
+          data: null,
+          error: err instanceof Error ? err.message : 'Unable to load AI summaries',
+        });
+      });
+  }, [activeMatchId, isOnline]);
 
   return (
     <AppShell>
-      <section className="kb-card mb-6 p-6 sm:p-8">
-        <div className="flex flex-wrap items-center gap-2">
-          <StatusPill tone="red">
-            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-red-400 animate-pulse" />
-            REAL-TIME CRICKET
-          </StatusPill>
-          <StatusPill tone="emerald">Simulated Demo Data</StatusPill>
-        </div>
-
-        <h1 className="mt-4 max-w-2xl text-3xl font-extrabold tracking-tight text-white sm:text-4xl">
-          Every delivery, live scorecard, fan prediction &amp; AI insight in one match centre.
-        </h1>
-
-        <p className="mt-3 max-w-2xl text-sm leading-relaxed text-slate-300 sm:text-base">
-          Follow ball-by-ball updates over native WebSockets, inspect authoritative batting and
-          bowling scorecards, predict upcoming overs, join moderated fan chat, and ask grounded
-          questions backed directly by PostgreSQL statistics.
-        </p>
-
-        <div className="mt-6 flex flex-wrap items-center gap-3">
-          <Link
-            to="/matches/demo"
-            className="kb-focus inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400"
+      <div className="space-y-4">
+        {/* Compact Cricbuzz-style Live Match Strip */}
+        {loadedMatches.length > 0 && (
+          <section
+            aria-label="Live match strip"
+            className="kb-scrollbar-subtle -mx-3 flex items-stretch gap-2 overflow-x-auto bg-[#4A4A4A] px-3 py-2 sm:mx-0 sm:rounded-[var(--radius-card)] sm:px-3"
           >
-            <span>Open Demo Match Centre</span>
-            <ChevronRightIcon className="h-4 w-4" />
-          </Link>
-          <button
-            type="button"
-            onClick={() => {
-              void loadMatches();
-              void verifyHealth();
-            }}
-            className="kb-focus inline-flex items-center gap-1.5 rounded-lg border border-pitch-700 bg-pitch-850 px-3.5 py-2.5 text-sm font-medium text-slate-200 transition hover:bg-pitch-800"
-          >
-            <RefreshIcon className="h-4 w-4" />
-            <span>Refresh Matches</span>
-          </button>
-        </div>
-      </section>
+            {loadedMatches.map((m) => {
+              const inn = m.currentInnings;
+              const isSelected = m.id === featuredMatch?.id;
+              return (
+                <div
+                  key={m.id}
+                  className={`flex min-w-60 shrink-0 items-center justify-between gap-3 rounded-[var(--radius-control)] border bg-white px-3 py-1.5 text-xs text-[#222222] shadow-sm ${
+                    isSelected ? 'border-[#009270] ring-1 ring-[#009270]' : 'border-transparent'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleSelectPreview(m.id)}
+                    aria-pressed={isSelected}
+                    className="kb-focus min-w-0 flex-1 text-left"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className={`inline-block h-1.5 w-1.5 rounded-full ${
+                          isStaleOrOffline
+                            ? 'bg-[#666666]'
+                            : m.status === 'LIVE'
+                              ? 'bg-[#D32F2F] kb-live-pulse'
+                              : 'bg-[#006B52]'
+                        }`}
+                      />
+                      <span className="truncate font-bold uppercase tracking-wide text-[#222222]">
+                        {m.teamA.code} vs {m.teamB.code}
+                      </span>
+                      <span
+                        className={`rounded px-1 py-0.5 text-[9px] font-bold uppercase ${
+                          m.status === 'COMPLETED'
+                            ? 'bg-[#EEEEEE] text-[#444444]'
+                            : 'bg-[#E6F4F1] text-[#006B52]'
+                        }`}
+                      >
+                        {m.status === 'COMPLETED' ? 'Done' : 'Sim'}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 truncate text-[11px] text-[#666666]">
+                      {m.status === 'COMPLETED' && m.resultSummary
+                        ? m.resultSummary
+                        : inn
+                          ? `${inn.battingTeam} ${inn.runs}/${inn.wickets} (${inn.overs})`
+                          : `Cycle #${m.cycleNumber}`}
+                    </p>
+                  </button>
+                  <Link
+                    to={`/matches/${encodeURIComponent(m.id)}`}
+                    className="kb-focus shrink-0 font-bold text-[#1866DB] hover:underline"
+                  >
+                    Match ›
+                  </Link>
+                </div>
+              );
+            })}
+          </section>
+        )}
 
-      <section aria-labelledby="live-matches-heading" className="space-y-4">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <div>
-            <h2 id="live-matches-heading" className="text-lg font-bold text-white">
-              Live Matches
-            </h2>
-            <p className="text-xs text-slate-400">
-              Loaded directly from <code className="font-mono text-slate-300">GET /api/matches</code>
+        {/* Compact Editorial Header */}
+        <section className="flex flex-wrap items-center justify-between gap-2 border-b border-[#CCCCCC] pb-2">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="kb-heading-display">Live Cricket Match Centre</h1>
+              {!isOnline && <StatusIndicator kind="offline" label="Offline" announce={false} />}
+            </div>
+            <p className="mt-0.5 text-xs text-[#555555]">
+              Live scores, ball-by-ball updates, full scorecards, predictions, and grounded AI insights.
             </p>
           </div>
-          <p className="text-xs text-slate-400">
-            All demo match scores are simulated and not real international fixtures.
-          </p>
-        </div>
+          <Button
+            variant="outline"
+            size="sm"
+            loading={matchesState.status === 'loading'}
+            onClick={() => void loadMatches()}
+          >
+            <RefreshIcon className="h-3.5 w-3.5" />
+            <span>Refresh</span>
+          </Button>
+        </section>
 
-        {matchesState.status === 'loading' ? (
-          <div className="grid gap-4 md:grid-cols-2">
-            <div className="kb-card p-5">
-              <LoadingBlock label="Loading live matches" rows={4} />
-            </div>
-          </div>
-        ) : matchesState.status === 'error' ? (
-          <ErrorBanner
-            title="Unable to load matches"
-            message={matchesState.message}
-            onRetry={() => void loadMatches()}
-          />
-        ) : matchesState.matches.length === 0 ? (
-          <EmptyState
-            title="No active matches"
-            description="The backend returned zero matches. Start or initialize the demo simulator and refresh."
-            action={
-              <button
-                type="button"
-                onClick={() => void loadMatches()}
-                className="kb-focus rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
-              >
-                Check again
-              </button>
-            }
-          />
-        ) : (
-          <div className="grid gap-4 md:grid-cols-2">
-            {matchesState.matches.map((match) => (
-              <MatchCard key={match.id} match={match} />
-            ))}
-          </div>
-        )}
-      </section>
-
-      <section
-        aria-labelledby="api-health-heading"
-        className="kb-card-muted mt-8 flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-      >
-        <div className="flex items-center gap-2 text-xs">
-          <span
-            aria-hidden="true"
-            className={
-              health.status === 'connected'
-                ? 'h-2 w-2 rounded-full bg-emerald-400'
-                : health.status === 'loading'
-                  ? 'h-2 w-2 animate-pulse rounded-full bg-amber-400'
-                  : 'h-2 w-2 rounded-full bg-red-500'
-            }
-          />
-          <h2 id="api-health-heading" className="font-semibold text-slate-300">
-            API Status:
-          </h2>
-          <span
+        {isStaleOrOffline && (
+          <div
             role="status"
             aria-live="polite"
-            className={
-              health.status === 'connected'
-                ? 'text-emerald-300'
-                : health.status === 'loading'
-                  ? 'text-amber-200'
-                  : 'text-red-300'
-            }
+            className="rounded-[var(--radius-control)] border border-[#D97706]/45 bg-[#FEF3C7] px-3.5 py-2 text-xs text-[#92400E]"
           >
-            {health.status === 'loading' ? 'Checking GET /api/health…' : health.message}
-          </span>
+            <strong className="font-bold">
+              {!isOnline ? 'You are offline.' : 'Showing cached match snapshot.'}
+            </strong>{' '}
+            {matchesState.status === 'loaded' && matchesState.syncedAt
+              ? `Last synced ${formatSyncedAt(matchesState.syncedAt)}.`
+              : 'Reconnect to load the latest scores.'}{' '}
+            Cached scores are not labeled as live.
+          </div>
+        )}
+
+        {/* 1. Featured Live Match Scoreboard */}
+        <section aria-labelledby="featured-match-heading" className="space-y-2">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h2
+              id="featured-match-heading"
+              className="kb-heading-section uppercase tracking-wide text-[#006B52]"
+            >
+              Featured Match
+            </h2>
+            <p className="text-[11px] text-[#555555]">
+              Simulated T20 matches — not real international cricket scoring.
+            </p>
+          </div>
+
+          {matchesState.status === 'loading' ? (
+            <FeaturedMatchSkeleton />
+          ) : matchesState.status === 'error' ? (
+            <ErrorBanner
+              title="Unable to load matches"
+              message={matchesState.message}
+              onRetry={() => void loadMatches()}
+            />
+          ) : featuredMatch ? (
+            <FeaturedMatchCard match={featuredMatch} isStaleOrOffline={isStaleOrOffline} />
+          ) : (
+            <EmptyState
+              title="No active matches"
+              description="The backend returned zero matches. Start or initialize the demo simulator and check again."
+              action={
+                <Button variant="primary" size="sm" onClick={() => void loadMatches()}>
+                  Check again
+                </Button>
+              }
+            />
+          )}
+        </section>
+
+        {secondaryMatches.length > 0 && (
+          <section aria-labelledby="more-matches-heading" className="space-y-2">
+            <h2
+              id="more-matches-heading"
+              className="kb-heading-section uppercase tracking-wide text-[#222222]"
+            >
+              More Matches
+            </h2>
+            <div className="grid gap-3 md:grid-cols-2">
+              {secondaryMatches.map((match) => (
+                <MatchSummaryCard
+                  key={match.id}
+                  match={match}
+                  isStaleOrOffline={isStaleOrOffline}
+                  onSelectPreview={handleSelectPreview}
+                />
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* 3. Match Highlights (full-width stat strip) */}
+        <MatchHighlightsSection match={featuredMatch} analyticsState={analyticsState} />
+
+        {/* Two-column editorial grid: Main content (Left) + Sidebar modules (Right) */}
+        <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_360px]">
+          <div className="min-w-0 space-y-4">
+            {/* 2. Latest Match Updates */}
+            <LatestUpdatesSection matchId={activeMatchId} state={ballsState} />
+
+            {/* 4. Top Performers */}
+            <TopPerformersSection matchId={activeMatchId} scorecardState={scorecardState} />
+
+            {/* 5. Predict & Win Points */}
+            <PredictPreviewSection match={featuredMatch} />
+
+            {/* 8. Recent Match Results */}
+            <RecentResultsSection matchId={activeMatchId} analyticsState={analyticsState} />
+          </div>
+
+          <aside className="min-w-0 space-y-4">
+            {/* 6. Top Predictors (lazy-loaded on scroll) */}
+            <TopPredictorsSection
+              matchId={activeMatchId}
+              state={leaderboardState}
+              onVisible={handleLeaderboardVisible}
+            />
+
+            {/* 7. AI Match Insights (lazy-loaded persisted summaries, zero AI quota!) */}
+            <AiInsightsSection
+              matchId={activeMatchId}
+              state={insightsState}
+              onVisible={handleInsightsVisible}
+            />
+          </aside>
         </div>
-        <button
-          type="button"
-          onClick={() => void verifyHealth()}
-          disabled={health.status === 'loading'}
-          className="kb-focus rounded-md border border-pitch-700 bg-pitch-850 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:bg-pitch-800 disabled:opacity-50"
-        >
-          Check
-        </button>
-      </section>
+
+        {/* 9. Install App Promotional Banner (hidden automatically in standalone mode) */}
+        <InstallAppBanner />
+      </div>
+
+      <BackToTopButton />
     </AppShell>
   );
 }

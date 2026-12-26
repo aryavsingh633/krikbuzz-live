@@ -9,13 +9,16 @@ import {
 } from '../api/chat';
 import { useAuth } from '../context/AuthContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
+import { getUserInitials } from '../lib/match-ui';
 import {
   computeSnapshotRetryPlan,
   DEFAULT_CHAT_FEED_LIMIT,
   HARD_CHAT_FEED_CAP,
   mergeChatMessages,
 } from '../services/websocket';
-import type { ChatMessageDto, ChatStreamEvent } from '../types/realtime';
+import type { ChatMessageDto, ChatStreamEvent, ConnectionStatus } from '../types/realtime';
+import { ArrowDownIcon, ChatIcon, ShieldIcon } from './Icons';
+import { Badge, ConnectionBadge, EmptyState, SkeletonTable } from './ui';
 
 export interface ChatPanelProps {
   matchId: string;
@@ -23,6 +26,8 @@ export interface ChatPanelProps {
   syncVersion: number;
   /** Registers this panel's live WebSocket chat message handler without tearing down WS. */
   registerChatListener: (listener: ((event: ChatStreamEvent) => void) | null) => void;
+  /** Optional shared stream status from `LiveMatchPage` (zero extra WebSocket connections). */
+  wsStatus?: ConnectionStatus;
 }
 
 const CHAT_PAGE_SIZE = 50;
@@ -35,16 +40,19 @@ function formatChatTimestamp(iso: string): string {
 }
 
 /**
- * Functional realtime Fan Chat panel:
- * - Loads initial history via GET /api/matches/:id/chat with bounded exponential backoff retry.
- * - Merges live WebSocket chat events concurrently with history/catch-up deduplicated by ID.
- * - Supports loading older pages while preserving reader scroll position.
- * - Never forces scroll-to-bottom while a user is reading older messages.
- * - Renders strictly plain React text (zero dangerouslySetInnerHTML).
- * - Never automatically retries POST after ambiguous network errors (prevents duplicate posts).
- * - Invalidates pending authenticated submissions cleanly on logout or match change.
+ * Real-time moderated Fan Zone chat panel:
+ * - Reuses the single shared match WebSocket via `registerChatListener`.
+ * - Preserves bounded exponential backoff, cursor catch-up, duplicate prevention, scroll
+ *   restoration on older pages, and non-retrying POST to avoid duplicate submissions.
+ * - Renders user-generated text strictly as plain React nodes (zero dangerouslySetInnerHTML).
+ * - Does not guess message ownership from display names because `ChatMessageDto` has no userId.
  */
-export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPanelProps) {
+export function ChatPanel({
+  matchId,
+  syncVersion,
+  registerChatListener,
+  wsStatus,
+}: ChatPanelProps) {
   const { token, isAuthenticated } = useAuth();
   const isOnline = useOnlineStatus();
   const [messages, setMessages] = useState<ChatMessageDto[]>([]);
@@ -53,6 +61,7 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
   const [loadingInitial, setLoadingInitial] = useState(true);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
+  const [unreadCount, setUnreadCount] = useState(0);
 
   const [draft, setDraft] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -102,9 +111,9 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
     const el = listRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
+    setUnreadCount(0);
   }, []);
 
-  // Live WebSocket chat messages merge monotonically without disturbing older-page readers.
   const handleLiveChat = useCallback(
     (event: ChatStreamEvent) => {
       if (event.matchId !== activeMatchRef.current) return;
@@ -117,9 +126,14 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
       };
       const nearBottom = isNearBottom();
       shouldStickBottomRef.current = nearBottom;
-      // Preserve messages while a user is reading older history scrolled away from the bottom.
       const effectiveCap = nearBottom ? maxFeedCap : Math.max(maxFeedCap, HARD_CHAT_FEED_CAP);
-      setMessages((prev) => mergeChatMessages(prev, [incoming], effectiveCap));
+      setMessages((prev) => {
+        const next = mergeChatMessages(prev, [incoming], effectiveCap);
+        if (!nearBottom && next.length > prev.length) {
+          setUnreadCount((c) => c + 1);
+        }
+        return next;
+      });
     },
     [isNearBottom, maxFeedCap],
   );
@@ -186,7 +200,6 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
     }
   }, [clearHistoryRetry, matchId, maxFeedCap]);
 
-  // Reset per-match state and load recent approved chat history on mount / match change.
   useEffect(() => {
     disposedRef.current = false;
     initialLoadedRef.current = false;
@@ -200,6 +213,7 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
     setHasMore(false);
     setNextBeforeCursor(null);
     setMaxFeedCap(DEFAULT_CHAT_FEED_LIMIT);
+    setUnreadCount(0);
     setSubmitNotice(null);
     setSubmitting(false);
 
@@ -230,7 +244,6 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
     };
   }, [matchId, loadInitialHistory, clearHistoryRetry]);
 
-  // Bounded reconnect catch-up (runs only on WS `connected` bumps, never on every ball).
   useEffect(() => {
     if (syncVersion === prevSyncVersionRef.current) return;
     prevSyncVersionRef.current = syncVersion;
@@ -251,7 +264,6 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
         const collected: ChatMessageDto[] = [];
         let latestCursor: string | null = afterCursor;
 
-        // Loop bounded catch-up pages so >50 missed messages during an outage recover cleanly.
         for (let page = 0; page < MAX_CATCHUP_PAGES && cursor; page += 1) {
           const res = await fetchChatHistoryRequest(
             matchId,
@@ -275,7 +287,7 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
           setMessages((prev) => mergeChatMessages(prev, collected, effectiveCap));
         }
       } catch {
-        // Silent best-effort catch-up; user can also click Retry if history is unreachable.
+        // Silent best-effort catch-up.
       } finally {
         catchUpInFlightRef.current = false;
       }
@@ -287,7 +299,6 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
     };
   }, [syncVersion, matchId, loadInitialHistory, isNearBottom, maxFeedCap]);
 
-  // Logout immediately clears authenticated submission state and invalidates in-flight POSTs.
   useEffect(() => {
     if (!isAuthenticated || !token) {
       submitGenRef.current += 1;
@@ -298,7 +309,6 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
     }
   }, [isAuthenticated, token]);
 
-  // Live Retry-After countdown timer for HTTP 429 chat rate limits.
   useEffect(() => {
     if (retryAfterSec <= 0) return;
     const timer = window.setTimeout(() => {
@@ -315,7 +325,6 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
     return () => window.clearTimeout(timer);
   }, [retryAfterSec]);
 
-  // Stick to bottom only when already near bottom (or after the user's own send).
   useEffect(() => {
     if (shouldStickBottomRef.current) {
       scrollToBottom();
@@ -337,10 +346,7 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
     try {
       const res = await fetchChatHistoryRequest(
         matchId,
-        {
-          limit: CHAT_PAGE_SIZE,
-          before: nextBeforeCursor,
-        },
+        { limit: CHAT_PAGE_SIZE, before: nextBeforeCursor },
         undefined,
         controller.signal,
       );
@@ -357,7 +363,6 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
       setNextBeforeCursor(res.nextBeforeCursor);
       setMessages((prev) => mergeChatMessages(prev, res.messages, raisedCap));
 
-      // Restore scroll offset after prepending older messages so reading position stays put.
       window.requestAnimationFrame(() => {
         if (!listRef.current) return;
         const delta = listRef.current.scrollHeight - prevScrollHeight;
@@ -403,7 +408,6 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
     setSubmitNotice(null);
 
     try {
-      // Single explicit POST (never auto-retried on network failure to prevent duplicate messages).
       const saved = await postChatMessageRequest(
         myMatchId,
         myToken,
@@ -448,14 +452,14 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
         if (err.status === 422) {
           setSubmitNotice({
             kind: 'warning',
-            text: 'Message blocked by AI moderation. Keep chat respectful and cricket-focused.',
+            text: 'Message rejected by community moderation. Keep chat respectful and cricket-focused.',
           });
           return;
         }
         if (err.status === 503) {
           setSubmitNotice({
             kind: 'error',
-            text: 'AI moderation is temporarily unavailable. Your message was not posted.',
+            text: 'Moderation service is temporarily unavailable. Your message was not posted.',
           });
           return;
         }
@@ -488,20 +492,39 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
   };
 
   return (
-    <section
-      aria-labelledby="chat-heading"
-      className="kb-card p-5 sm:p-6"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-pitch-800/90 pb-3">
-        <div>
-          <h2 id="chat-heading" className="text-sm font-semibold tracking-wide text-slate-100">
-            Fan Chat
-          </h2>
-          <p className="mt-0.5 text-xs text-slate-400">
-            AI-moderated live discussion · Max 5 messages / 10s
-          </p>
+    <section aria-labelledby="chat-heading" className="kb-card p-5 sm:p-6">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--color-border-subtle)] pb-4">
+        <div className="flex items-start gap-3">
+          <span
+            aria-hidden="true"
+            className="mt-0.5 inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--radius-control)] bg-[var(--color-status-info)]/14 text-[var(--color-status-info)]"
+          >
+            <ChatIcon className="h-5 w-5" />
+          </span>
+          <div>
+            <h2 id="chat-heading" className="kb-heading-page text-lg sm:text-xl">
+              Fan Zone
+            </h2>
+            <p className="mt-0.5 text-xs text-[var(--color-text-secondary)]">
+              Live cricket discussion · Max 5 messages / 10s
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge tone="sky">
+            <ShieldIcon className="h-3 w-3" />
+            Moderated
+          </Badge>
+          {wsStatus && <ConnectionBadge status={wsStatus} />}
         </div>
       </div>
+
+      {/* Community moderation notice */}
+      <p className="mt-3 rounded-[var(--radius-control)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-base)]/75 px-3 py-2 text-[11px] text-[var(--color-text-secondary)]">
+        Messages are screened by server-side AI moderation before posting. Keep discussion
+        respectful and match-focused.
+      </p>
 
       {hasMore && (
         <div className="mt-3 text-center">
@@ -509,69 +532,98 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
             type="button"
             onClick={() => void handleLoadOlder()}
             disabled={loadingOlder}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 focus-visible:outline-2 focus-visible:outline-emerald-400 disabled:opacity-60"
+            className="kb-focus min-h-9 rounded-[var(--radius-control)] border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
           >
             {loadingOlder ? 'Loading older…' : 'Load older messages'}
           </button>
         </div>
       )}
 
-      <div
-        ref={listRef}
-        onScroll={() => {
-          shouldStickBottomRef.current = isNearBottom();
-        }}
-        role="log"
-        aria-live="polite"
-        aria-relevant="additions"
-        aria-label="Fan chat messages"
-        className="mt-3 max-h-72 space-y-2 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950/60 p-3"
-      >
-        {loadingInitial && messages.length === 0 ? (
-          <p className="text-sm text-slate-400">Loading recent fan chat…</p>
-        ) : historyError && messages.length === 0 ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-rose-300">
-            <span>{historyError}</span>
+      <div className="relative mt-3">
+        <div
+          ref={listRef}
+          onScroll={() => {
+            const near = isNearBottom();
+            shouldStickBottomRef.current = near;
+            if (near && unreadCount > 0) setUnreadCount(0);
+          }}
+          role="log"
+          aria-live="off"
+          aria-label="Fan chat messages"
+          className="kb-scrollbar-subtle max-h-[26rem] min-h-40 space-y-2 overflow-y-auto rounded-[var(--radius-control)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-base)]/80 p-3"
+        >
+          {loadingInitial && messages.length === 0 ? (
+            <SkeletonTable rows={4} />
+          ) : historyError && messages.length === 0 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-[#B71C1C]">
+              <span>{historyError}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  historyRetryAttemptRef.current = 0;
+                  void loadInitialHistory();
+                }}
+                className="kb-focus rounded border border-[#D32F2F]/40 bg-white px-2.5 py-1 text-xs font-semibold text-[#B71C1C]"
+              >
+                Retry
+              </button>
+            </div>
+          ) : messages.length === 0 ? (
+            <EmptyState
+              title="No messages yet"
+              description="Cheer on your team or share your take on the match."
+            />
+          ) : (
+            <ul className="space-y-2.5">
+              {messages.map((msg) => (
+                <li
+                  key={msg.id}
+                  className="flex items-start gap-2.5 rounded-[var(--radius-control)] border border-[var(--color-border-subtle)] bg-[var(--color-bg-card)] px-3 py-2.5"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--color-bg-surface)] text-[10px] font-bold text-[var(--color-text-primary)] ring-1 ring-[var(--color-border-strong)]/50"
+                  >
+                    {getUserInitials(msg.authorName)}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="truncate text-xs font-semibold text-[var(--color-accent-primary-text)]">
+                        {msg.authorName}
+                      </span>
+                      <time
+                        dateTime={msg.createdAt}
+                        className="shrink-0 text-[11px] tabular-nums text-[var(--color-text-secondary)]"
+                      >
+                        {formatChatTimestamp(msg.createdAt)}
+                      </time>
+                    </div>
+                    <p className="mt-0.5 break-words text-sm leading-snug text-[var(--color-text-primary)]">
+                      {msg.text}
+                    </p>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        {unreadCount > 0 && (
+          <div className="mt-2 flex justify-center">
             <button
               type="button"
-              onClick={() => {
-                historyRetryAttemptRef.current = 0;
-                void loadInitialHistory();
-              }}
-              className="rounded border border-rose-400/40 px-2.5 py-1 text-xs font-medium text-rose-200 hover:bg-rose-500/10 focus-visible:outline-2 focus-visible:outline-emerald-400"
+              onClick={scrollToBottom}
+              className="kb-focus inline-flex min-h-9 items-center gap-1.5 rounded-full border border-[#1866DB]/35 bg-[#EBF3FD] px-3.5 py-1 text-xs font-semibold text-[#1450B0]"
             >
-              Retry
+              <ArrowDownIcon className="h-3.5 w-3.5" />
+              {unreadCount} new message{unreadCount === 1 ? '' : 's'} — jump to latest
             </button>
           </div>
-        ) : messages.length === 0 ? (
-          <p className="text-sm text-slate-400">
-            No messages yet. Cheer on your team or share your take on the match!
-          </p>
-        ) : (
-          <ul className="space-y-2.5">
-            {messages.map((msg) => (
-              <li
-                key={msg.id}
-                className="rounded-lg border border-slate-800/80 bg-slate-900/70 px-3 py-2"
-              >
-                <div className="flex items-baseline justify-between gap-2">
-                  <span className="text-xs font-semibold text-emerald-300">{msg.authorName}</span>
-                  <time
-                    dateTime={msg.createdAt}
-                    className="text-[11px] tabular-nums text-slate-500"
-                  >
-                    {formatChatTimestamp(msg.createdAt)}
-                  </time>
-                </div>
-                <p className="mt-1 break-words text-sm text-slate-100">{msg.text}</p>
-              </li>
-            ))}
-          </ul>
         )}
       </div>
 
       {historyError && messages.length > 0 && (
-        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--color-status-warning-text)]">
           <span>{historyError}</span>
           <button
             type="button"
@@ -579,7 +631,7 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
               historyRetryAttemptRef.current = 0;
               void loadInitialHistory();
             }}
-            className="underline hover:text-white focus-visible:outline-2 focus-visible:outline-emerald-400"
+            className="kb-focus underline hover:text-[var(--color-text-primary)]"
           >
             Retry
           </button>
@@ -590,25 +642,38 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
         <p
           role="status"
           aria-live="polite"
-          className="mt-3 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
+          className="mt-3 rounded-[var(--radius-control)] border border-[var(--color-status-warning)]/35 bg-[var(--color-status-warning)]/10 px-3 py-2 text-xs text-[var(--color-status-warning-text)]"
         >
-          Fan chat is disabled while offline. Messages are not queued in the background.
+          Fan Zone posting is disabled while offline. Messages are not queued.
         </p>
       )}
 
       {!isAuthenticated ? (
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/60 p-3.5">
-          <p className="text-sm text-slate-300">Sign in to join the live fan chat.</p>
-          <Link
-            to="/login"
-            className="rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-emerald-400"
-          >
-            Sign in
-          </Link>
+        <div className="kb-card-muted mt-4 flex flex-wrap items-center justify-between gap-3 p-4">
+          <p className="text-sm text-[var(--color-text-secondary)]">
+            Sign in to join the live Fan Zone discussion.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Link
+              to="/login"
+              className="kb-focus inline-flex min-h-11 items-center rounded-[var(--radius-control)] bg-[var(--color-accent-primary)] px-4 py-2 text-xs font-semibold text-[var(--color-text-on-accent)] hover:bg-[var(--color-accent-primary-hover)]"
+            >
+              Sign in
+            </Link>
+            <Link
+              to="/signup"
+              className="kb-focus inline-flex min-h-11 items-center rounded-[var(--radius-control)] border border-[var(--color-border-default)] bg-[var(--color-bg-surface)] px-4 py-2 text-xs font-semibold text-[var(--color-text-primary)]"
+            >
+              Sign up
+            </Link>
+          </div>
         </div>
       ) : (
         <form onSubmit={handleFormSubmit} className="mt-4 space-y-2">
-          <label htmlFor="fan-chat-input" className="block text-xs font-medium text-slate-300">
+          <label
+            htmlFor="fan-chat-input"
+            className="block text-xs font-semibold text-[var(--color-text-primary)]"
+          >
             Send a message
           </label>
           <textarea
@@ -621,10 +686,10 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
             placeholder={
               !isOnline
                 ? 'Offline — reconnect to send chat messages'
-                : 'Share your cricket take (Press Enter to send)…'
+                : 'Share your cricket take (Enter to send, Shift+Enter for new line)…'
             }
             aria-describedby="fan-chat-counter fan-chat-status"
-            className="w-full resize-none rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none disabled:opacity-60"
+            className="kb-focus w-full resize-none rounded-[var(--radius-control)] border border-[var(--color-border-default)] bg-[var(--color-bg-base)] px-3.5 py-2.5 text-sm text-[var(--color-text-primary)] placeholder:text-[var(--color-text-secondary)]/70 focus:border-[var(--color-accent-primary)] disabled:opacity-60"
           />
 
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -632,8 +697,8 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
               id="fan-chat-counter"
               className={
                 rawCodePoints > MAX_CHAT_MESSAGE_CODE_POINTS
-                  ? 'text-xs font-medium tabular-nums text-rose-300'
-                  : 'text-xs tabular-nums text-slate-400'
+                  ? 'text-xs font-semibold tabular-nums text-[#B71C1C]'
+                  : 'text-xs tabular-nums text-[var(--color-text-secondary)]'
               }
             >
               {rawCodePoints} / {MAX_CHAT_MESSAGE_CODE_POINTS}
@@ -647,7 +712,7 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
                 codePoints === 0 ||
                 codePoints > MAX_CHAT_MESSAGE_CODE_POINTS
               }
-              className="rounded-lg bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
+              className="kb-focus inline-flex min-h-11 items-center rounded-[var(--radius-control)] bg-[var(--color-accent-primary)] px-5 py-2 text-xs font-bold text-[var(--color-text-on-accent)] hover:bg-[var(--color-accent-primary-hover)] disabled:cursor-not-allowed disabled:opacity-55"
             >
               {!isOnline
                 ? 'Offline'
@@ -664,10 +729,10 @@ export function ChatPanel({ matchId, syncVersion, registerChatListener }: ChatPa
               <p
                 className={
                   submitNotice.kind === 'ok'
-                    ? 'text-xs text-emerald-300'
+                    ? 'text-xs font-medium text-[var(--color-accent-primary-text)]'
                     : submitNotice.kind === 'warning'
-                      ? 'text-xs text-amber-200'
-                      : 'text-xs text-rose-300'
+                      ? 'text-xs font-medium text-[var(--color-status-warning-text)]'
+                      : 'text-xs font-medium text-[#B71C1C]'
                 }
               >
                 {submitNotice.kind === 'warning' && retryAfterSec > 0

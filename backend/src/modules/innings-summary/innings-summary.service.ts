@@ -16,8 +16,9 @@ const INNINGS_SUMMARY_SYSTEM_PROMPT = [
   'Generate EXACTLY THREE concise, distinct highlights for the completed innings inside <facts>...</facts>.',
   'Each highlight MUST reference a UNIQUE factId from the supplied allowlisted facts list and use distinct categories whenever possible.',
   'Every number, score, over, player name, and team code in a highlight MUST come strictly from THAT SINGLE referenced factId object.',
-  'NEVER combine stats from two facts inside one highlight.',
-  'NEVER invent shot directions, fielding positions, partnerships, bowling speeds, weather, crowds, records, historical achievements, or turning points.',
+  'NEVER mention a player name unless it appears in that exact fact object\'s `players` array (never name players inside BEST_OVER, INNINGS_TOTAL, CHASE_OUTCOME, BOUNDARIES, or EXTRAS).',
+  'NEVER combine stats from two facts inside one highlight. Prefer keeping target/result mentions strictly in CHASE_OUTCOME, not INNINGS_TOTAL.',
+  'Use plain, neutral factual language ONLY. NEVER use shot types, fielding positions, bowling speeds, weather, crowds, or evaluative clichés including: turning point, game-changing, match-winning, dominant victory, clinical win, partnership, stand of, record, historic, history, masterclass, unstoppable, brilliant spell, legendary, hat-trick, fifer, or five-for.',
   'For innings 1, never mention a target, chase, or match result.',
   'Keep title short (3-65 chars) and description concise (15-220 chars).',
   'Return ONLY JSON matching: {"highlights":[{"factId":"<id>","title":"<short title>","description":"<grounded description>"}]}.',
@@ -68,7 +69,10 @@ export type InningsSummaryGenerationResult =
     };
 
 export interface InningsSummaryService {
-  generateSummary(context: InningsSummaryContext): Promise<InningsSummaryGenerationResult>;
+  generateSummary(
+    context: InningsSummaryContext,
+    options?: { previousValidationError?: string | null },
+  ): Promise<InningsSummaryGenerationResult>;
 }
 
 export interface CreateInningsSummaryServiceOptions {
@@ -88,7 +92,7 @@ export function createInningsSummaryService(
   const { client, model, timeoutMs, budget } = options;
 
   return {
-    async generateSummary(context): Promise<InningsSummaryGenerationResult> {
+    async generateSummary(context, options): Promise<InningsSummaryGenerationResult> {
       const estimatedTokens = CALIBRATED_SUMMARY_ESTIMATED_TOKENS;
       const reservation = budget
         ? await budget.tryAcquireAsync('innings_summary', estimatedTokens, model)
@@ -115,13 +119,19 @@ export function createInningsSummaryService(
         })),
       };
 
+      const retryHint =
+        options?.previousValidationError &&
+        options.previousValidationError.startsWith('VALIDATION_')
+          ? `\nPrevious output was rejected for: ${options.previousValidationError.slice(0, 140)}. Fix that issue strictly using plain factual wording.`
+          : '';
+
       let settlement: AiReservationSettleInput = { outcome: 'UNKNOWN' };
       try {
         const result = await client.completeChat({
           model,
           messages: [
             { role: 'system', content: INNINGS_SUMMARY_SYSTEM_PROMPT },
-            { role: 'user', content: `<facts>${JSON.stringify(compactFacts)}</facts>` },
+            { role: 'user', content: `<facts>${JSON.stringify(compactFacts)}</facts>${retryHint}` },
           ],
           temperature: 0.2,
           // Headroom accommodates reasoning tokens + 3 structured highlight objects cleanly.

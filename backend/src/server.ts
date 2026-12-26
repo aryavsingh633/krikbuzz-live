@@ -31,8 +31,11 @@ import {
   RedisEventTransport,
 } from './modules/redis/index.js';
 import {
+  DEMO_MATCH_2_ID,
   DEMO_MATCH_ID,
   ensureMatchInitialized,
+  SIMULATED_MATCH_IDS,
+  SIMULATED_MATCH_PRESETS,
   SimulatorScheduler,
   SimulatorService,
 } from './modules/simulator/index.js';
@@ -52,40 +55,55 @@ async function main() {
   });
   await db.checkConnectivity();
 
-  // Idempotently seed teams/players and permanent "demo" match before serving traffic.
-  const initResult = await ensureMatchInitialized(db.prisma, DEMO_MATCH_ID);
-  console.log(
-    `[server] Demo match ready (id=${initResult.matchId}, createdInitialCycle=${initResult.createdInitialCycle})`,
-  );
+  // Idempotently seed teams/players for all configured simulated matches before serving traffic.
+  const simulatorServices: Record<string, SimulatorService> = {};
+  const schedulers: SimulatorScheduler[] = [];
 
-  const demoSimulatorService = new SimulatorService(
-    db.prisma,
-    DEMO_MATCH_ID,
-    {
-      enabled: env.aiCommentaryEnabled,
-      maxAttempts: env.aiCommentaryMaxAttempts,
-      maxPendingBacklog: env.aiCommentaryMaxPendingBacklog,
-    },
-    {
-      enabled: env.aiSummaryEnabled,
-      maxAttempts: env.aiSummaryMaxAttempts,
-    },
-    {
-      enabled: env.pushEnabled,
-      maxAttempts: env.pushMaxAttempts,
-      expiryMs: env.pushNotificationTtlSeconds * 1_000,
-    },
-  );
-  await demoSimulatorService.recover();
+  for (const matchId of SIMULATED_MATCH_IDS) {
+    const initResult = await ensureMatchInitialized(db.prisma, matchId);
+    console.log(
+      `[server] Simulated match ready (id=${initResult.matchId}, createdInitialCycle=${initResult.createdInitialCycle})`,
+    );
 
-  const scheduler = env.simulatorEnabled
-    ? new SimulatorScheduler(db.prisma, demoSimulatorService, {
-        matchId: DEMO_MATCH_ID,
-        intervalMs: env.simulatorIntervalMs,
-        leaseDurationMs: env.simulatorLeaseDurationMs,
-        leaseRenewIntervalMs: env.simulatorLeaseRenewIntervalMs,
-      })
-    : null;
+    // Keep background AI commentary & innings summaries scoped to the primary "demo" match
+    // so "demo-2" cannot double background AI volume or starve "demo" under existing quotas.
+    const isPrimaryDemo = matchId === DEMO_MATCH_ID;
+    const autoRestartOnComplete =
+      SIMULATED_MATCH_PRESETS[matchId]?.autoRestartOnComplete ?? true;
+    const svc = new SimulatorService(
+      db.prisma,
+      matchId,
+      {
+        enabled: isPrimaryDemo ? env.aiCommentaryEnabled : false,
+        maxAttempts: env.aiCommentaryMaxAttempts,
+        maxPendingBacklog: env.aiCommentaryMaxPendingBacklog,
+      },
+      {
+        enabled: isPrimaryDemo ? env.aiSummaryEnabled : false,
+        maxAttempts: env.aiSummaryMaxAttempts,
+      },
+      {
+        enabled: env.pushEnabled,
+        maxAttempts: env.pushMaxAttempts,
+        expiryMs: env.pushNotificationTtlSeconds * 1_000,
+      },
+      { autoRestartOnComplete },
+    );
+    await svc.recover();
+    simulatorServices[matchId] = svc;
+
+    if (env.simulatorEnabled) {
+      schedulers.push(
+        new SimulatorScheduler(db.prisma, svc, {
+          matchId,
+          intervalMs: env.simulatorIntervalMs,
+          leaseDurationMs: env.simulatorLeaseDurationMs,
+          leaseRenewIntervalMs: env.simulatorLeaseRenewIntervalMs,
+        }),
+      );
+    }
+  }
+  const demoSimulatorService = simulatorServices[DEMO_MATCH_ID]!;
 
   // Optional distributed Redis Pub/Sub & rate limiting (explicitly enabled via REDIS_ENABLED=true).
   const redisManager = env.redisEnabled
@@ -225,7 +243,7 @@ async function main() {
     compactPrompt: true,
   });
   console.log(
-    `[ai] provider=${aiConfig.provider} credentials=${aiConfig.apiKey ? 'configured' : 'MISSING'} modModel=${aiConfig.moderationModel || 'MISSING'} commModel=${commentaryModel || 'MISSING'} askModel=${askModel || 'MISSING'} summaryModel=${summaryModel || 'MISSING'} commEnabled=${env.aiCommentaryEnabled} summaryEnabled=${env.aiSummaryEnabled} commBatchSize=${env.aiCommentaryBatchSize} effBatchSize=${capacity.effectiveBatchSize} commBatchWaitMs=${env.aiCommentaryBatchWaitMs} commMaxConcurrent=${env.aiCommentaryMaxConcurrent} commTimeoutMs=${env.aiCommentaryTimeoutMs} commMaxAttempts=${env.aiCommentaryMaxAttempts} globalRpm=${env.aiGlobalMaxRequestsPerMinute} bgRpmCap=${backgroundRpm} bgRpdCap=${capacity.backgroundRpdCap} bgTpdCap=${capacity.backgroundTpdCap} intResTpm=${env.aiInteractiveReservedTpm} intResConc=${env.aiInteractiveReservedConcurrent} estDailySummaries=${capacity.dailyInningsSummaries}`,
+    `[ai] provider=${aiConfig.provider} credentials=${aiConfig.apiKey ? 'configured' : 'MISSING'} modModel=${aiConfig.moderationModel || 'MISSING'} commModel=${commentaryModel || 'MISSING'} askModel=${askModel || 'MISSING'} summaryModel=${summaryModel || 'MISSING'} commEnabled=${env.aiCommentaryEnabled} summaryEnabled=${env.aiSummaryEnabled} bgMatchScope=${DEMO_MATCH_ID} secondaryMatch=${DEMO_MATCH_2_ID}(bgAi=paused) commBatchSize=${env.aiCommentaryBatchSize} effBatchSize=${capacity.effectiveBatchSize} commBatchWaitMs=${env.aiCommentaryBatchWaitMs} commMaxConcurrent=${env.aiCommentaryMaxConcurrent} commTimeoutMs=${env.aiCommentaryTimeoutMs} commMaxAttempts=${env.aiCommentaryMaxAttempts} globalRpm=${env.aiGlobalMaxRequestsPerMinute} bgRpmCap=${backgroundRpm} bgRpdCap=${capacity.backgroundRpdCap} bgTpdCap=${capacity.backgroundTpdCap} intResTpm=${env.aiInteractiveReservedTpm} intResConc=${env.aiInteractiveReservedConcurrent} estDailySummaries=${capacity.dailyInningsSummaries}`,
   );
   if (env.aiCommentaryEnabled && !capacity.supportsContinuousCoverage) {
     console.warn(
@@ -317,10 +335,13 @@ async function main() {
       wsHub.publishChatMessage(event);
     },
     demoSimulatorService,
+    simulatorServices,
   });
   const server = createServer(app);
 
-  await wsHub.attachSimulator(DEMO_MATCH_ID, demoSimulatorService);
+  for (const [matchId, svc] of Object.entries(simulatorServices)) {
+    await wsHub.attachSimulator(matchId, svc);
+  }
   await wsHub.startTransport();
   wsHub.start();
   const wsServer = attachWebSocketServer(server, wsHub, wsDataAccess, wsConfig);
@@ -340,9 +361,7 @@ async function main() {
 
     // Ordered shutdown: stop new simulator ticks -> stop commentary worker ->
     // stop WS upgrades/timers/sockets -> close rate limiters & HTTP server -> disconnect DB.
-    if (scheduler) {
-      await scheduler.stop();
-    }
+    await Promise.allSettled(schedulers.map((s) => s.stop()));
     if (pushWorker) {
       await pushWorker.stop();
     }
@@ -383,8 +402,10 @@ async function main() {
     console.log(
       `[server] Krikbuzz Live backend listening on http://127.0.0.1:${env.port} (${env.nodeEnv})`,
     );
-    if (scheduler) {
-      scheduler.start();
+    if (schedulers.length > 0) {
+      for (const s of schedulers) {
+        s.start();
+      }
     } else {
       console.log('[server] Background simulator disabled via SIMULATOR_ENABLED=false');
     }

@@ -28,9 +28,6 @@ export type WicketAlertUiState =
 
 /**
  * Accessible opt-in Wicket Push Notification control inside the Live Match Centre.
- * - Never requests browser notification permission on page load (explicit click only).
- * - Waits for an activated root Service Worker before calling `pushManager.subscribe()`.
- * - Guards against concurrent/duplicate enable or disable clicks via `inFlightRef`.
  */
 export function WicketAlertControl({ matchId }: { matchId: string }) {
   const { token, user } = useAuth();
@@ -136,7 +133,6 @@ export function WicketAlertControl({ matchId }: { matchId: string }) {
         return;
       }
 
-      // Wait until /sw.js is genuinely activated before calling pushManager.subscribe().
       const reg = await ensureActiveServiceWorker();
       if (!mountedRef.current) return;
       let browserSub = await reg.pushManager.getSubscription();
@@ -203,16 +199,16 @@ export function WicketAlertControl({ matchId }: { matchId: string }) {
 
   return (
     <div
-      className="kb-card-muted flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 text-xs"
+      className="kb-card flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 text-xs"
       aria-live="polite"
     >
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <span className="font-semibold text-white">Wicket Push Alerts</span>
+        <span className="font-bold text-[#222222]">Wicket Push Alerts</span>
         {uiState === 'subscribed' && <StatusPill tone="emerald">Subscribed</StatusPill>}
         {uiState === 'denied' && <StatusPill tone="red">Permission Blocked</StatusPill>}
         {uiState === 'unavailable' && <StatusPill tone="slate">Disabled on Server</StatusPill>}
         {uiState === 'unsupported' && <StatusPill tone="slate">Browser Unsupported</StatusPill>}
-        <span className="text-slate-400">
+        <span className="text-[#666666]">
           {uiState === 'unsupported'
             ? 'Use a modern browser over HTTPS (or localhost) to enable background wicket alerts.'
             : uiState === 'unavailable'
@@ -231,7 +227,7 @@ export function WicketAlertControl({ matchId }: { matchId: string }) {
         {uiState === 'unauthenticated' ? (
           <Link
             to="/login"
-            className="kb-focus rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 font-semibold text-emerald-200 hover:bg-emerald-500/25"
+            className="kb-focus rounded-[var(--radius-control)] border border-[#009270]/40 bg-[#E6F4F1] px-3 py-1.5 font-bold text-[#006B52] hover:bg-[#D5EDE7]"
           >
             Sign in to enable
           </Link>
@@ -240,7 +236,7 @@ export function WicketAlertControl({ matchId }: { matchId: string }) {
             type="button"
             disabled={!isOnline}
             onClick={() => void handleDisable()}
-            className="kb-focus rounded-lg border border-pitch-700 bg-pitch-850 px-3 py-1.5 font-semibold text-slate-200 hover:bg-pitch-800 disabled:cursor-not-allowed disabled:opacity-50"
+            className="kb-focus rounded-[var(--radius-control)] border border-[#DDDDDD] bg-[#F5F5F5] px-3 py-1.5 font-bold text-[#222222] hover:bg-[#E8E8E8] disabled:cursor-not-allowed disabled:opacity-50"
           >
             {!isOnline ? 'Offline' : 'Disable alerts'}
           </button>
@@ -249,19 +245,19 @@ export function WicketAlertControl({ matchId }: { matchId: string }) {
             type="button"
             disabled={!isOnline}
             onClick={() => void handleEnable()}
-            className="kb-focus rounded-lg bg-emerald-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+            className="kb-focus rounded-[var(--radius-control)] bg-[#009270] px-3 py-1.5 font-bold text-white hover:bg-[#00795C] disabled:cursor-not-allowed disabled:opacity-50"
           >
             {!isOnline ? 'Offline' : 'Enable wicket alerts'}
           </button>
         ) : uiState === 'subscribing' || uiState === 'unsubscribing' ? (
-          <span className="text-slate-300">
+          <span className="text-[#555555]">
             {uiState === 'subscribing' ? 'Enabling...' : 'Disabling...'}
           </span>
         ) : null}
       </div>
 
       {message && (
-        <p className="w-full text-[11px] text-amber-200" role="status">
+        <p className="w-full text-[11px] font-medium text-[#92400E]" role="status">
           {message}
         </p>
       )}

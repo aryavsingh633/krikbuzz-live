@@ -16,6 +16,7 @@ export function createMatchesRouter(deps: MatchesRouterDeps): Router {
 
   router.get('/', controller.listMatches);
   router.get('/:id/scorecard', controller.getScorecard);
+  router.get('/:id/analytics', controller.getAnalytics);
   router.get('/:id/balls', controller.getBalls);
   // Restricted strictly to ADMIN via server-side RBAC middleware + bounded rate limiter.
   if (deps.simulateRateLimit) {

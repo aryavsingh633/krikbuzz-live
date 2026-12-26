@@ -144,6 +144,7 @@ export interface ClaimedInningsSummaryJob {
   readonly maxAttempts: number;
   readonly workerId: string;
   readonly fencingEpoch: bigint;
+  readonly lastError?: string | null;
 }
 
 export interface InningsSummaryDto {
@@ -168,6 +169,30 @@ export type InningsSummaryEntryStatus =
   | 'FAILED'
   | 'UNAVAILABLE';
 
+export interface InningsSummaryMatchStats {
+  readonly battingTeam: { readonly code: string; readonly name: string };
+  readonly bowlingTeam: { readonly code: string; readonly name: string };
+  readonly totalRuns: number;
+  readonly wickets: number;
+  readonly legalBalls: number;
+  readonly maxOvers: number;
+  readonly overs: string;
+  readonly runRate: number | null;
+  readonly extras: {
+    readonly total: number;
+    readonly wides: number;
+    readonly noBalls: number;
+    readonly byes: number;
+    readonly legByes: number;
+  };
+  readonly boundaries: {
+    readonly fours: number;
+    readonly sixes: number;
+  };
+  readonly targetRuns: number | null;
+  readonly marginText: string | null;
+}
+
 export interface InningsSummaryApiEntry {
   readonly inningsNumber: 1 | 2;
   readonly inningsId: string;
@@ -177,6 +202,8 @@ export interface InningsSummaryApiEntry {
   readonly attempts: number;
   readonly maxAttempts: number;
   readonly summary: InningsSummaryDto | null;
+  /** Authoritative persisted match statistics populated when a completed innings has no AI summary. */
+  readonly matchStats?: InningsSummaryMatchStats | null;
 }
 
 export interface InningsSummaryApiResponse {

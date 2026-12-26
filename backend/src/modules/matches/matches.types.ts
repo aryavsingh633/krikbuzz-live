@@ -82,6 +82,9 @@ export interface ScorecardInningsDto {
     byes: number;
     legByes: number;
   };
+  strikerId: string | null;
+  nonStrikerId: string | null;
+  currentBowlerId: string | null;
   batting: ScorecardBatterDto[];
   bowling: ScorecardBowlerDto[];
   fallOfWickets: ScorecardFallOfWicketDto[];

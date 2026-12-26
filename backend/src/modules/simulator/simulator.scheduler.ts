@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { PrismaClient } from '../../generated/prisma/client.js';
 import { releaseLeaseIfOwned, tryAcquireOrRenewLease } from './simulator.lease.js';
-import { LeaseLostError, type SimulatorService } from './simulator.service.js';
+import { LeaseLostError, MatchCompletedError, type SimulatorService } from './simulator.service.js';
 import type { SimulatorLeaseState, SimulatorMetrics } from './simulator.types.js';
 
 export interface SimulatorSchedulerOptions {
@@ -37,6 +37,7 @@ export class SimulatorScheduler {
   private minIntervalMs: number | null = null;
   private maxIntervalMs: number | null = null;
   private lastTxDurationMs: number | null = null;
+  private idleLogged = false;
 
   constructor(
     private readonly prisma: PrismaClient,
@@ -165,6 +166,38 @@ export class SimulatorScheduler {
     const tickStartMs = Date.now();
 
     try {
+      // Check persistent completion/paused flag BEFORE acquiring a lease so completed matches
+      // stay completely idle across backend restarts with zero lease churn or extra deliveries.
+      const stateRows = await this.prisma.$queryRaw<
+        Array<{ sim_enabled: boolean; cycle_status: 'LIVE' | 'COMPLETED' | null }>
+      >`
+        SELECT m.sim_enabled, mc.status AS cycle_status
+        FROM matches m
+        LEFT JOIN match_cycles mc ON mc.id = m.current_cycle_id
+        WHERE m.id = ${this.options.matchId}
+        LIMIT 1
+      `;
+      const state = stateRows[0];
+      if (!state || !state.sim_enabled || state.cycle_status === 'COMPLETED') {
+        if (this.currentLease) {
+          const { ownerId, fencingEpoch } = this.currentLease;
+          this.currentLease = null;
+          this.service.invalidateCache();
+          await releaseLeaseIfOwned(this.prisma, this.options.matchId, ownerId, fencingEpoch).catch(
+            () => undefined,
+          );
+        }
+        if (!this.idleLogged) {
+          this.idleLogged = true;
+          console.log(
+            `[simulator] Match idle (simEnabled=${state?.sim_enabled ?? false}, cycleStatus=${state?.cycle_status ?? 'NONE'}) match=${this.options.matchId}; waiting for explicit restart`,
+          );
+        }
+        this.scheduleNextTick(this.options.leaseRenewIntervalMs);
+        return;
+      }
+      this.idleLogged = false;
+
       const lease = await tryAcquireOrRenewLease(
         this.prisma,
         this.options.matchId,
@@ -239,6 +272,18 @@ export class SimulatorScheduler {
         console.log(
           `[simulator] Cycle ${result.event.cycleNumber} completed (${result.event.matchResult?.status ?? 'DONE'}) seq=${result.event.seq}; started Cycle ${result.event.cycleNumber + 1}`,
         );
+      } else if (result.event.matchCompleted) {
+        console.log(
+          `[simulator] Cycle ${result.event.cycleNumber} completed (${result.event.matchResult?.status ?? 'DONE'}) seq=${result.event.seq}; halted match=${this.options.matchId} until explicit restart`,
+        );
+        const { ownerId, fencingEpoch } = lease;
+        this.currentLease = null;
+        this.idleLogged = true;
+        await releaseLeaseIfOwned(this.prisma, this.options.matchId, ownerId, fencingEpoch).catch(
+          () => undefined,
+        );
+        this.scheduleNextTick(this.options.leaseRenewIntervalMs);
+        return;
       }
 
       // Monotonic next-tick delay (subtract elapsed tick time so normal cadence stays tightly near intervalMs).
@@ -246,6 +291,22 @@ export class SimulatorScheduler {
       const nextDelayMs = Math.max(50, this.options.intervalMs - elapsedMs);
       this.scheduleNextTick(nextDelayMs);
     } catch (err) {
+      if (err instanceof MatchCompletedError) {
+        if (this.currentLease) {
+          const { ownerId, fencingEpoch } = this.currentLease;
+          this.currentLease = null;
+          this.service.invalidateCache();
+          await releaseLeaseIfOwned(this.prisma, this.options.matchId, ownerId, fencingEpoch).catch(
+            () => undefined,
+          );
+        }
+        if (!this.idleLogged) {
+          this.idleLogged = true;
+          console.log(`[simulator] ${err.message}; idling until explicit restart`);
+        }
+        this.scheduleNextTick(this.options.leaseRenewIntervalMs);
+        return;
+      }
       if (err instanceof LeaseLostError) {
         console.warn(`[simulator] ${err.message}`);
         this.currentLease = null;

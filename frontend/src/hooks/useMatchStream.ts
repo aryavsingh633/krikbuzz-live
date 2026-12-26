@@ -46,6 +46,8 @@ export interface UseMatchStreamResult {
   match: MatchSummary | null;
   recentBalls: BallEvent[];
   lastAppliedSeq: number;
+  /** Highest sequence present on the server at the latest WS `connected` handshake (replay watermark). */
+  replayThroughSeq: number;
   leaderboardVersion: number;
   predictionRefreshVersion: number;
   /** Incremented on each WebSocket `connected` event so ChatPanel runs bounded catch-up. */
@@ -98,6 +100,7 @@ export function useMatchStream({
   const [match, setMatch] = useState<MatchSummary | null>(null);
   const [recentBalls, setRecentBalls] = useState<BallEvent[]>([]);
   const [lastAppliedSeq, setLastAppliedSeq] = useState<number>(0);
+  const [replayThroughSeq, setReplayThroughSeq] = useState<number>(0);
   const [leaderboardVersion, setLeaderboardVersion] = useState<number>(0);
   const [predictionRefreshVersion, setPredictionRefreshVersion] = useState<number>(0);
   const [chatSyncVersion, setChatSyncVersion] = useState<number>(0);
@@ -346,6 +349,8 @@ export function useMatchStream({
 
           isFromCacheRef.current = false;
           setIsFromCache(false);
+          // Any ball <= latestSeq observed at handshake is replay/catch-up, even if sequential.
+          setReplayThroughSeq(msg.latestSeq);
           setStatus('live');
           setErrorMessage(null);
           // Refresh authoritative standings, prediction eligibility & chat catch-up on connect/reconnect.
@@ -407,11 +412,22 @@ export function useMatchStream({
         if (predCheck.shouldRefresh) {
           setPredictionRefreshVersion((v) => v + 1);
         }
+        let looksMatchTerminal = false;
         setMatch((prev) => {
           if (!prev) return prev;
           const prevInn = prev.currentInnings;
           const cycleChanged = prev.cycleNumber !== msg.cycleNumber;
           const inningsChanged = prevInn?.inningsNumber !== msg.innings;
+          const effectiveTarget =
+            !cycleChanged && !inningsChanged ? (prevInn?.target ?? null) : null;
+          if (
+            msg.innings === 2 &&
+            (msg.score.wickets >= 10 ||
+              msg.score.legalBalls >= prev.maxOvers * 6 ||
+              (effectiveTarget !== null && msg.score.runs >= effectiveTarget))
+          ) {
+            looksMatchTerminal = true;
+          }
           return {
             ...prev,
             lastSeq: msg.seq,
@@ -432,11 +448,9 @@ export function useMatchStream({
               legalBalls: msg.score.legalBalls,
               remainingLegalBalls: Math.max(0, prev.maxOvers * 6 - msg.score.legalBalls),
               runRate: msg.score.runRate,
-              target: !cycleChanged && !inningsChanged ? (prevInn?.target ?? null) : null,
+              target: effectiveTarget,
               runsRequired:
-                !cycleChanged && !inningsChanged && prevInn?.target != null
-                  ? Math.max(0, prevInn.target - msg.score.runs)
-                  : null,
+                effectiveTarget !== null ? Math.max(0, effectiveTarget - msg.score.runs) : null,
               requiredRunRate:
                 !cycleChanged && !inningsChanged ? (prevInn?.requiredRunRate ?? null) : null,
               isFreeHit: false,
@@ -444,8 +458,9 @@ export function useMatchStream({
           };
         });
 
-        // On cycle or innings transition, fetch authoritative batting team, target, and RRR.
-        if (transitioned) {
+        // On cycle transition, innings transition, or terminal ball of innings 2, fetch
+        // authoritative status (LIVE/COMPLETED), batting team, target, RRR, and result summary.
+        if (transitioned || looksMatchTerminal) {
           void refreshSnapshot(abortController.signal)
             .then((freshResult) => {
               if (!freshResult || disposedRef.current || generationRef.current !== gen) return;
@@ -619,6 +634,7 @@ export function useMatchStream({
     match,
     recentBalls,
     lastAppliedSeq,
+    replayThroughSeq,
     leaderboardVersion,
     predictionRefreshVersion,
     chatSyncVersion,

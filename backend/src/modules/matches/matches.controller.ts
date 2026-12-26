@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 import type { MatchesService } from './matches.service.js';
 import {
+  validateCycleQuery,
   validateMatchIdParam,
   validateSimulateBody,
   validateSinceQuery,
@@ -19,6 +20,14 @@ export function createMatchesController(matchesService: MatchesService) {
       res.status(200).json(scorecard);
     },
 
+    async getAnalytics(req: Request, res: Response): Promise<void> {
+      const matchId = validateMatchIdParam(req.params.id);
+      const cycle = validateCycleQuery(req.query.cycle);
+      const analytics = await matchesService.getAnalytics(matchId, cycle);
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json(analytics);
+    },
+
     async getBalls(req: Request, res: Response): Promise<void> {
       const matchId = validateMatchIdParam(req.params.id);
       const since = validateSinceQuery(req.query.since);
@@ -27,8 +36,11 @@ export function createMatchesController(matchesService: MatchesService) {
 
     async simulate(req: Request, res: Response): Promise<void> {
       const matchId = validateMatchIdParam(req.params.id);
-      validateSimulateBody(req.body);
-      const result = await matchesService.simulateStep(matchId);
+      const { action } = validateSimulateBody(req.body);
+      const result =
+        action === 'restart'
+          ? await matchesService.restartMatchCycle(matchId)
+          : await matchesService.simulateStep(matchId);
       res.status(200).json(result);
     },
   };

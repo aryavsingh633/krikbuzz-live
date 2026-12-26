@@ -49,6 +49,20 @@ export class MatchNotFoundError extends Error {
   }
 }
 
+export class MatchCompletedError extends Error {
+  constructor(matchId: string) {
+    super(`Match "${matchId}" has completed its current cycle`);
+    this.name = 'MatchCompletedError';
+  }
+}
+
+export class CycleAlreadyActiveError extends Error {
+  constructor(matchId: string) {
+    super(`Match "${matchId}" already has a live cycle`);
+    this.name = 'CycleAlreadyActiveError';
+  }
+}
+
 export class StaleStateError extends Error {
   constructor(expected: bigint, actual: bigint) {
     super(`Expected lastSeq ${expected.toString()}, but DB has ${actual.toString()}`);
@@ -89,6 +103,11 @@ export interface SimulatorPushOptions {
   expiryMs?: number;
 }
 
+export interface SimulatorLifecycleOptions {
+  /** True loops indefinitely into a new cycle; false halts after completing the active cycle. */
+  autoRestartOnComplete?: boolean;
+}
+
 export class SimulatorService {
   private cachedContext: ActiveMatchContext | null = null;
   private readonly listeners: Set<DeliveryCommittedListener> = new Set();
@@ -100,7 +119,12 @@ export class SimulatorService {
     private readonly commentaryOptions?: SimulatorCommentaryOptions,
     private readonly summaryOptions?: SimulatorSummaryOptions,
     private readonly pushOptions?: SimulatorPushOptions,
+    private readonly lifecycleOptions?: SimulatorLifecycleOptions,
   ) {}
+
+  private get autoRestartOnComplete(): boolean {
+    return this.lifecycleOptions?.autoRestartOnComplete ?? true;
+  }
 
   onDeliveryCommitted(listener: DeliveryCommittedListener): () => void {
     this.listeners.add(listener);
@@ -169,6 +193,15 @@ export class SimulatorService {
           }
 
           // 4. Use cached active state only when lastSeq matches DB; otherwise recover from DB.
+          if (lockedMatch.current_cycle_id) {
+            const cycleRows = await tx.$queryRaw<Array<{ status: 'LIVE' | 'COMPLETED' }>>`
+              SELECT status FROM match_cycles WHERE id = ${lockedMatch.current_cycle_id}::uuid LIMIT 1
+            `;
+            if (cycleRows[0]?.status === 'COMPLETED') {
+              throw new MatchCompletedError(this.matchId);
+            }
+          }
+
           let ctx = this.cachedContext;
           if (
             !ctx ||
@@ -177,6 +210,9 @@ export class SimulatorService {
             ctx.inningsState.status !== 'LIVE'
           ) {
             ctx = await recoverActiveMatchContext(tx, this.matchId);
+          }
+          if (ctx.inningsState.status !== 'LIVE') {
+            throw new MatchCompletedError(this.matchId);
           }
 
           // 5. Allocate next monotonic permanent sequence (never resets across innings/cycles).
@@ -484,68 +520,86 @@ export class SimulatorService {
               },
             });
 
-            // Start the next internal cycle immediately under the permanent match ID (alternate batting first).
-            const nextCycleNumber = ctx.cycleNumber + 1;
-            const nextBattingFirst =
-              nextCycleNumber % 2 === 1 ? ctx.teamA : ctx.teamB;
-            const nextBowlingFirst =
-              nextBattingFirst.id === ctx.teamA.id ? ctx.teamB : ctx.teamA;
+            if (this.autoRestartOnComplete) {
+              // Start the next internal cycle immediately under the permanent match ID (alternate batting first).
+              const nextCycleNumber = ctx.cycleNumber + 1;
+              const nextBattingFirst =
+                nextCycleNumber % 2 === 1 ? ctx.teamA : ctx.teamB;
+              const nextBowlingFirst =
+                nextBattingFirst.id === ctx.teamA.id ? ctx.teamB : ctx.teamA;
 
-            const newCycle = await tx.matchCycle.create({
-              data: {
-                matchId: this.matchId,
-                cycleNumber: nextCycleNumber,
-                status: 'LIVE',
-                currentInningsNumber: 1,
-                tossWinnerTeamId: nextBattingFirst.id,
-                battingFirstTeamId: nextBattingFirst.id,
-              },
-            });
+              const newCycle = await tx.matchCycle.create({
+                data: {
+                  matchId: this.matchId,
+                  cycleNumber: nextCycleNumber,
+                  status: 'LIVE',
+                  currentInningsNumber: 1,
+                  tossWinnerTeamId: nextBattingFirst.id,
+                  battingFirstTeamId: nextBattingFirst.id,
+                },
+              });
 
-            const newInningsState = createInningsState({
-              inningsNumber: 1,
-              battingTeam: nextBattingFirst,
-              bowlingTeam: nextBowlingFirst,
-              strikerId: nextBattingFirst.players[0]!.id,
-              nonStrikerId: nextBattingFirst.players[1]!.id,
-              config: outcome.state.config,
-            });
-
-            const newInningsRow = await tx.innings.create({
-              data: {
-                matchCycleId: newCycle.id,
+              const newInningsState = createInningsState({
                 inningsNumber: 1,
-                battingTeamId: newInningsState.battingTeam.id,
-                bowlingTeamId: newInningsState.bowlingTeam.id,
-                status: 'LIVE',
-                strikerId: newInningsState.strikerId,
-                nonStrikerId: newInningsState.nonStrikerId,
-                isFreeHit: false,
-              },
-            });
+                battingTeam: nextBattingFirst,
+                bowlingTeam: nextBowlingFirst,
+                strikerId: nextBattingFirst.players[0]!.id,
+                nonStrikerId: nextBattingFirst.players[1]!.id,
+                config: outcome.state.config,
+              });
 
-            await tx.match.update({
-              where: { id: this.matchId },
-              data: {
+              const newInningsRow = await tx.innings.create({
+                data: {
+                  matchCycleId: newCycle.id,
+                  inningsNumber: 1,
+                  battingTeamId: newInningsState.battingTeam.id,
+                  bowlingTeamId: newInningsState.bowlingTeam.id,
+                  status: 'LIVE',
+                  strikerId: newInningsState.strikerId,
+                  nonStrikerId: newInningsState.nonStrikerId,
+                  isFreeHit: false,
+                },
+              });
+
+              await tx.match.update({
+                where: { id: this.matchId },
+                data: {
+                  lastSeq: nextSeq,
+                  currentCycleId: newCycle.id,
+                },
+              });
+
+              nextCycleCreated = true;
+              nextContext = {
+                ...ctx,
                 lastSeq: nextSeq,
-                currentCycleId: newCycle.id,
-              },
-            });
-
-            nextCycleCreated = true;
-            nextContext = {
-              ...ctx,
-              lastSeq: nextSeq,
-              cycleId: newCycle.id,
-              cycleNumber: nextCycleNumber,
-              inningsId: newInningsRow.id,
-              inningsNumber: 1,
-              firstInningsTotalRuns: null,
-              inningsState: newInningsState,
-            };
+                cycleId: newCycle.id,
+                cycleNumber: nextCycleNumber,
+                inningsId: newInningsRow.id,
+                inningsNumber: 1,
+                firstInningsTotalRuns: null,
+                inningsState: newInningsState,
+              };
+            } else {
+              // Stop-after-complete mode: preserve final result & history and disable auto-simulation
+              // persistently so backend restarts never resume a completed match.
+              await tx.match.update({
+                where: { id: this.matchId },
+                data: {
+                  lastSeq: nextSeq,
+                  simEnabled: false,
+                },
+              });
+              nextCycleCreated = false;
+              nextContext = {
+                ...ctx,
+                lastSeq: nextSeq,
+                inningsState: outcome.state,
+              };
+            }
           }
 
-          if (!nextCycleCreated) {
+          if (!nextCycleCreated && !matchCompleted) {
             await tx.match.update({
               where: { id: this.matchId },
               data: { lastSeq: nextSeq },
@@ -608,5 +662,177 @@ export class SimulatorService {
       nextInningsCreated: txResult.nextInningsCreated,
       txDurationMs,
     };
+  }
+
+  /**
+   * Explicitly starts a new match cycle for a completed match (admin restart).
+   * - Serializes on `matches FOR UPDATE` so concurrent restart requests never create duplicate cycles.
+   * - Refuses with CycleAlreadyActiveError when the current cycle is still LIVE.
+   * - Preserves all completed cycles, deliveries, predictions, chat, and monotonic `last_seq`.
+   */
+  async startNextCycle(): Promise<{
+    cycleId: string;
+    cycleNumber: number;
+    inningsId: string;
+    battingTeamCode: string;
+    bowlingTeamCode: string;
+    lastSeq: number;
+  }> {
+    const txRes = await this.prisma.$transaction(
+      async (tx) => {
+        const lockedRows = await tx.$queryRaw<
+          Array<{
+            id: string;
+            last_seq: bigint;
+            current_cycle_id: string | null;
+            max_overs: number;
+            team_a_id: string;
+            team_b_id: string;
+            is_simulated: boolean;
+          }>
+        >`
+          SELECT id, last_seq, current_cycle_id, max_overs, team_a_id, team_b_id, is_simulated
+          FROM matches
+          WHERE id = ${this.matchId}
+          FOR UPDATE
+        `;
+        const lockedMatch = lockedRows[0];
+        if (!lockedMatch) {
+          throw new MatchNotFoundError(this.matchId);
+        }
+
+        if (lockedMatch.current_cycle_id) {
+          const cycleRow = await tx.matchCycle.findUnique({
+            where: { id: lockedMatch.current_cycle_id },
+            select: { status: true },
+          });
+          if (cycleRow?.status === 'LIVE') {
+            throw new CycleAlreadyActiveError(this.matchId);
+          }
+        }
+
+        const teamA = await tx.team.findUniqueOrThrow({
+          where: { id: lockedMatch.team_a_id },
+          include: { players: { orderBy: { battingOrder: 'asc' } } },
+        });
+        const teamB = await tx.team.findUniqueOrThrow({
+          where: { id: lockedMatch.team_b_id },
+          include: { players: { orderBy: { battingOrder: 'asc' } } },
+        });
+
+        const maxCycle = await tx.matchCycle.aggregate({
+          where: { matchId: this.matchId },
+          _max: { cycleNumber: true },
+        });
+        const nextCycleNumber = (maxCycle._max.cycleNumber ?? 0) + 1;
+
+        const rosterA = {
+          id: teamA.id,
+          code: teamA.code,
+          name: teamA.name,
+          shortName: teamA.shortName,
+          players: teamA.players.map((p) => ({
+            id: p.id,
+            name: p.name,
+            role: p.role,
+            battingOrder: p.battingOrder,
+            canBowl: p.canBowl,
+          })),
+        };
+        const rosterB = {
+          id: teamB.id,
+          code: teamB.code,
+          name: teamB.name,
+          shortName: teamB.shortName,
+          players: teamB.players.map((p) => ({
+            id: p.id,
+            name: p.name,
+            role: p.role,
+            battingOrder: p.battingOrder,
+            canBowl: p.canBowl,
+          })),
+        };
+
+        const battingFirst = nextCycleNumber % 2 === 1 ? rosterA : rosterB;
+        const bowlingFirst = battingFirst.id === rosterA.id ? rosterB : rosterA;
+
+        const newCycle = await tx.matchCycle.create({
+          data: {
+            matchId: this.matchId,
+            cycleNumber: nextCycleNumber,
+            status: 'LIVE',
+            currentInningsNumber: 1,
+            tossWinnerTeamId: battingFirst.id,
+            battingFirstTeamId: battingFirst.id,
+          },
+        });
+
+        const newInningsState = createInningsState({
+          inningsNumber: 1,
+          battingTeam: battingFirst,
+          bowlingTeam: bowlingFirst,
+          strikerId: battingFirst.players[0]!.id,
+          nonStrikerId: battingFirst.players[1]!.id,
+          config: {
+            maxOvers: lockedMatch.max_overs,
+            maxWickets: Math.min(10, battingFirst.players.length - 1),
+            legalBallsPerOver: 6,
+            maxOversPerBowler: Math.max(1, Math.ceil(lockedMatch.max_overs / 5)),
+          },
+        });
+
+        const newInnings = await tx.innings.create({
+          data: {
+            matchCycleId: newCycle.id,
+            inningsNumber: 1,
+            battingTeamId: battingFirst.id,
+            bowlingTeamId: bowlingFirst.id,
+            status: 'LIVE',
+            strikerId: newInningsState.strikerId,
+            nonStrikerId: newInningsState.nonStrikerId,
+            isFreeHit: false,
+          },
+        });
+
+        await tx.match.update({
+          where: { id: this.matchId },
+          data: {
+            currentCycleId: newCycle.id,
+            simEnabled: true,
+          },
+        });
+
+        const nextContext: ActiveMatchContext = {
+          matchId: this.matchId,
+          isSimulated: lockedMatch.is_simulated,
+          maxOvers: lockedMatch.max_overs,
+          lastSeq: lockedMatch.last_seq,
+          cycleId: newCycle.id,
+          cycleNumber: nextCycleNumber,
+          inningsId: newInnings.id,
+          inningsNumber: 1,
+          teamA: rosterA,
+          teamB: rosterB,
+          firstInningsTotalRuns: null,
+          inningsState: newInningsState,
+        };
+
+        return {
+          nextContext,
+          result: {
+            cycleId: newCycle.id,
+            cycleNumber: nextCycleNumber,
+            inningsId: newInnings.id,
+            battingTeamCode: battingFirst.code,
+            bowlingTeamCode: bowlingFirst.code,
+            lastSeq: toSafeSeqNumber(lockedMatch.last_seq),
+          },
+        };
+      },
+      { maxWait: DEFAULT_TX_MAX_WAIT_MS, timeout: DEFAULT_TX_TIMEOUT_MS },
+    );
+
+    this.cachedContext = txRes.nextContext;
+    return txRes.result;
   }
 }

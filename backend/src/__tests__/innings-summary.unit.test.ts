@@ -760,4 +760,72 @@ describe('Phase 12.2 (G2) — Innings Summary Context, Validation & Envelope Tes
       ).valid,
     ).toBe(false);
   });
+
+  it('accepts natural target phrasing in innings-2 INNINGS_TOTAL while still rejecting wrong targets or non-target numbers', () => {
+    const chaseCtx = buildInningsSummaryContext({
+      matchId: 'demo',
+      maxOvers: 20,
+      cycleNumber: 103,
+      inningsNumber: 2,
+      battingTeam: { code: 'AUS', name: 'Australia (Simulated)' },
+      bowlingTeam: { code: 'IND', name: 'India (Simulated)' },
+      totalRuns: 202,
+      wickets: 7,
+      legalBalls: 112,
+      extras: { total: 4, wides: 2, noBalls: 1, byes: 1, legByes: 0 },
+      targetRuns: 201,
+      terminalSeq: 220,
+      deliveries: makeDeliveries(),
+      allPlayerNames: ['Rohit Sharma', 'Virat Kohli', 'Shubman Gill', 'Mitchell Starc'],
+    });
+
+    const validPhrasings = [
+      'AUS scored 202/7 in 18.4 overs after chasing down 201.',
+      'AUS finished on 202/7 in 18.4 overs to overhaul 201.',
+      'AUS reached 202/7 in 18.4 overs against a 201-run target.',
+      'AUS posted 202/7 in 18.4 overs (target: 201).',
+      'AUS replied with 202/7 in 18.4 overs, passing 201.',
+    ];
+    for (const desc of validPhrasings) {
+      const res = parseAndValidateInningsSummary(
+        JSON.stringify({
+          highlights: [
+            { factId: 'INNINGS_TOTAL', title: 'AUS chase total', description: desc },
+            { factId: 'BOUNDARIES', title: 'Boundary output', description: 'AUS hit 1 four and 1 six in the innings.' },
+            { factId: 'EXTRAS', title: 'Extras conceded', description: 'IND gave away 4 extras including 2 wides.' },
+          ],
+        }),
+        chaseCtx,
+      );
+      expect(res.valid, `${desc} -> ${res.reason}`).toBe(true);
+    }
+
+    // Wrong target number in chase phrasing MUST still be rejected.
+    expect(
+      parseAndValidateInningsSummary(
+        JSON.stringify({
+          highlights: [
+            { factId: 'INNINGS_TOTAL', title: 'Bad target', description: 'AUS scored 202/7 in 18.4 overs after chasing down 199.' },
+            { factId: 'BOUNDARIES', title: 'Boundary output', description: 'AUS hit 1 four and 1 six in the innings.' },
+            { factId: 'EXTRAS', title: 'Extras conceded', description: 'IND gave away 4 extras including 2 wides.' },
+          ],
+        }),
+        chaseCtx,
+      ).valid,
+    ).toBe(false);
+
+    // Bare non-target usage of targetRuns (e.g. claiming 201 wickets/runs) MUST still be rejected.
+    expect(
+      parseAndValidateInningsSummary(
+        JSON.stringify({
+          highlights: [
+            { factId: 'INNINGS_TOTAL', title: 'Wrong total', description: 'AUS finished on 201 runs in 18.4 overs.' },
+            { factId: 'BOUNDARIES', title: 'Boundary output', description: 'AUS hit 1 four and 1 six in the innings.' },
+            { factId: 'EXTRAS', title: 'Extras conceded', description: 'IND gave away 4 extras including 2 wides.' },
+          ],
+        }),
+        chaseCtx,
+      ).valid,
+    ).toBe(false);
+  });
 });

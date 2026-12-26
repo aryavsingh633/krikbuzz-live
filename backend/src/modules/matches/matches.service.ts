@@ -14,9 +14,12 @@ import {
   toSafeSeqNumber,
 } from '../scoring/index.js';
 import {
+  CycleAlreadyActiveError,
+  MatchCompletedError,
   MatchNotFoundError,
   type SimulatorService,
 } from '../simulator/simulator.service.js';
+import { getMatchAnalytics, type MatchAnalyticsDto } from './matches.analytics.js';
 import {
   formatInningsSummary,
   serializeBallRow,
@@ -83,6 +86,9 @@ interface ScorecardInningsSqlRow {
   no_balls: number;
   byes: number;
   leg_byes: number;
+  striker_id: string | null;
+  non_striker_id: string | null;
+  current_bowler_id: string | null;
   batting_team_code: string;
   batting_team_name: string;
   bowling_team_code: string;
@@ -269,6 +275,7 @@ export async function fetchBallBatch(
 export interface MatchesService {
   listMatches(): Promise<MatchSummaryDto[]>;
   getScorecard(matchId: string): Promise<MatchScorecardDto>;
+  getAnalytics(matchId: string, cycleNumber?: number): Promise<MatchAnalyticsDto>;
   getBallsSince(matchId: string, since: bigint): Promise<BallDto[]>;
   streamBallsSince(matchId: string, since: bigint, res: Response): Promise<void>;
   simulateStep(matchId: string): Promise<{
@@ -276,6 +283,15 @@ export interface MatchesService {
     matchId: string;
     simEnabled: boolean;
     ball: BallDto;
+  }>;
+  restartMatchCycle(matchId: string): Promise<{
+    action: 'restart';
+    matchId: string;
+    simEnabled: boolean;
+    cycleNumber: number;
+    battingTeamCode: string;
+    bowlingTeamCode: string;
+    lastSeq: number;
   }>;
 }
 
@@ -414,6 +430,9 @@ export function createMatchesService(
               i.no_balls,
               i.byes,
               i.leg_byes,
+              i.striker_id,
+              i.non_striker_id,
+              i.current_bowler_id,
               bt.code AS batting_team_code,
               bt.name AS batting_team_name,
               bwt.code AS bowling_team_code,
@@ -642,6 +661,9 @@ export function createMatchesService(
                 byes: inn.byes,
                 legByes: inn.leg_byes,
               },
+              strikerId: inn.striker_id,
+              nonStrikerId: inn.non_striker_id,
+              currentBowlerId: inn.current_bowler_id,
               batting,
               bowling,
               fallOfWickets,
@@ -667,6 +689,10 @@ export function createMatchesService(
         throw new AppError(404, `Match "${matchId}" not found`, 'MATCH_NOT_FOUND');
       }
       return result;
+    },
+
+    async getAnalytics(matchId: string, cycleNumber?: number): Promise<MatchAnalyticsDto> {
+      return getMatchAnalytics(prisma, matchId, cycleNumber);
     },
 
     /**
@@ -811,6 +837,13 @@ export function createMatchesService(
         if (err instanceof MatchNotFoundError) {
           throw new AppError(404, `Match "${matchId}" not found`, 'MATCH_NOT_FOUND');
         }
+        if (err instanceof MatchCompletedError) {
+          throw new AppError(
+            409,
+            `Match "${matchId}" has completed its current cycle. Restart the match to begin a new cycle.`,
+            'MATCH_COMPLETED',
+          );
+        }
         throw err;
       }
 
@@ -826,6 +859,39 @@ export function createMatchesService(
         simEnabled: match.simEnabled,
         ball,
       };
+    },
+
+    /**
+     * Admin-only explicit restart starting a new cycle for a completed match.
+     * - Serializes inside SimulatorService.startNextCycle() (`matches FOR UPDATE`) so
+     *   concurrent requests cannot create duplicate cycles.
+     */
+    async restartMatchCycle(matchId: string) {
+      const simService = getSimulatorService(matchId);
+      try {
+        const started = await simService.startNextCycle();
+        return {
+          action: 'restart' as const,
+          matchId,
+          simEnabled: true,
+          cycleNumber: started.cycleNumber,
+          battingTeamCode: started.battingTeamCode,
+          bowlingTeamCode: started.bowlingTeamCode,
+          lastSeq: started.lastSeq,
+        };
+      } catch (err) {
+        if (err instanceof MatchNotFoundError) {
+          throw new AppError(404, `Match "${matchId}" not found`, 'MATCH_NOT_FOUND');
+        }
+        if (err instanceof CycleAlreadyActiveError) {
+          throw new AppError(
+            409,
+            `Match "${matchId}" already has a live cycle in progress.`,
+            'CYCLE_ALREADY_LIVE',
+          );
+        }
+        throw err;
+      }
     },
   };
 }

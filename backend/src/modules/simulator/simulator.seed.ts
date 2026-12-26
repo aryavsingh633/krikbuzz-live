@@ -6,6 +6,7 @@ import {
   DEMO_MATCH_ID,
   DEMO_MATCH_TITLE,
   DEMO_MAX_OVERS,
+  SIMULATED_MATCH_PRESETS,
   SIMULATED_TEAMS,
   type SeedTeamDef,
 } from './simulator.config.js';
@@ -64,22 +65,25 @@ async function seedSingleTeam(
 }
 
 /**
- * Idempotently seeds simulated IND & AUS squads and ensures a permanent match exists
- * (defaulting to id = "demo"). Safe under concurrent backend startup — never deletes
- * historical teams, players, deliveries, cycles, or resets last_seq.
+ * Idempotently seeds simulated squads and ensures a permanent match exists
+ * (defaulting to id = "demo" with IND & AUS; id = "demo-2" seeds fictional ENG & SA).
+ * Safe under concurrent backend startup — never deletes historical teams, players,
+ * deliveries, cycles, or resets last_seq.
  */
 export async function ensureMatchInitialized(
   prisma: PrismaClient,
   matchId: string = DEMO_MATCH_ID,
-  options?: { title?: string; maxOvers?: number },
+  options?: { title?: string; maxOvers?: number; teams?: readonly [SeedTeamDef, SeedTeamDef] },
 ): Promise<{ matchId: string; createdInitialCycle: boolean }> {
-  const title = options?.title ?? DEMO_MATCH_TITLE;
-  const maxOvers = options?.maxOvers ?? DEMO_MAX_OVERS;
+  const preset = SIMULATED_MATCH_PRESETS[matchId];
+  const title = options?.title ?? preset?.title ?? DEMO_MATCH_TITLE;
+  const maxOvers = options?.maxOvers ?? preset?.maxOvers ?? DEMO_MAX_OVERS;
+  const teamDefs = options?.teams ?? preset?.teams ?? [SIMULATED_TEAMS[0]!, SIMULATED_TEAMS[1]!];
 
   return prisma.$transaction(
     async (tx) => {
-      const teamA = await seedSingleTeam(tx, SIMULATED_TEAMS[0]!);
-      const teamB = await seedSingleTeam(tx, SIMULATED_TEAMS[1]!);
+      const teamA = await seedSingleTeam(tx, teamDefs[0]);
+      const teamB = await seedSingleTeam(tx, teamDefs[1]);
 
       // Concurrent-safe insert: duplicate startup calls safely no-op.
       await tx.$executeRaw`
